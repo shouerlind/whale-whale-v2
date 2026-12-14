@@ -1,0 +1,47 @@
+# 构建产物
+*.exe
+*.test
+*.out
+/dist/
+/bin/
+
+# 运行时数据与私人记忆台：不进主仓库（只忽略根目录，避免误伤 src/whale2/memory 源码包）
+/data/
+/memory/
+/logs/
+/workspace/
+*.db
+*.db-wal
+*.db-shm
+*.mv2
+
+# 本地隐私扫描黑名单（仅本机自检用，不进仓库）
+.privacy_deny.txt
+
+# 配置与凭据
+config.yaml
+config.local.yaml
+.env
+.env.*
+!.env.example
+*.pem
+
+# Python / uv / 测试与评测产物
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+eval_data/
+
+# 本地草稿（local-markdown tracker 的约定位置）
+.scratch/
+
+# 主会话交接稿：现场记忆，不进主仓库
+HANDOFF.md
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+.DS_Store

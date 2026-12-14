@@ -1,0 +1,416 @@
+from __future__ import annotations
+
+import asyncio
+import time
+from datetime import datetime, time as clock_time, timedelta
+from pathlib import Path
+from typing import Any
+
+from whale2.brain.sleep import SleepConsolidator, SleepReport
+from whale2.legacy_db import ChatMessage
+from whale2.runtime.context import CST, SLEEP_CURSOR_KEY, GroupContext, to_cst
+from whale2.runtime.delivery import DeliveryPipeline, DeliveryReceipt, record_turn_decision
+from whale2.runtime.owner_commands import OwnerCommandRouter
+from whale2.runtime.storage import cleanup_old_tts_files
+from whale2.tools.checkin import BreezeCheckinClient, BreezeCheckinResult
+
+# 冷场冒泡节律：每 5 分钟看一眼（避免错过 20–30 分钟静默窗口），清醒社交时段 08:30–23:00，两次主动起头至少隔 90 分钟
+PROACTIVE_CHECK_SECONDS = 300.0
+PROACTIVE_MIN_GAP_MINUTES = 90.0
+PROACTIVE_ACTIVE_START = clock_time(8, 30)
+PROACTIVE_ACTIVE_END = clock_time(23, 0)
+
+# BreezeBlue 每日签到：启动 10 秒后先试一次，之后每小时检查；当日已签则内存跳过
+CHECKIN_INITIAL_DELAY_SECONDS = 10.0
+CHECKIN_INTERVAL_SECONDS = 3600.0
+
+# 睡眠期记忆固结：L0 持久游标键与单次整理上限（覆盖日均 1100-2000 条全量群聊，启动补消化最多回看 48 小时）
+SLEEP_BATCH_LIMIT = 2000
+SLEEP_CATCHUP_DELAY_SECONDS = 30.0
+SLEEP_CATCHUP_GAP_SECONDS = 20 * 3600.0
+SLEEP_CATCHUP_MAX_AGE_SECONDS = 48 * 3600.0
+
+
+def should_start_cold_chat(
+    now: datetime,
+    *,
+    last_message_at: datetime | None,
+    last_proactive_at: datetime | None,
+    proactive_count_today: int,
+    silence_minutes: int = 20,
+    max_per_day: int = 2,
+) -> bool:
+    """
+    冷场低频主动起头硬门控（纯函数，单测与实时共用）：
+    1. 仅限北京时间 08:30–23:00，深夜绝不打扰；
+    2. 每日主动次数不超过上限（默认 2 次）；
+    3. 距最近一条群消息安静满 silence_minutes 分钟（默认 20 分钟）；
+    4. 距上次主动起头至少间隔 90 分钟，避免自说自话刷屏。
+    """
+    cur = to_cst(now)
+    if not (PROACTIVE_ACTIVE_START <= cur.time() < PROACTIVE_ACTIVE_END):
+        return False
+    if proactive_count_today >= max_per_day:
+        return False
+    if last_message_at is not None:
+        quiet_minutes = (cur - to_cst(last_message_at)).total_seconds() / 60.0
+        if quiet_minutes < silence_minutes:
+            return False
+    if last_proactive_at is not None:
+        gap_minutes = (cur - to_cst(last_proactive_at)).total_seconds() / 60.0
+        if gap_minutes < PROACTIVE_MIN_GAP_MINUTES:
+            return False
+    return True
+
+
+class BackgroundScheduler:
+    """
+    后台周期任务调度器：
+    统一管理睡眠期记忆固结（含启动补消化、整理前快照与失败重试）、
+    每日存储清理、BreezeBlue 自动签到与冷场低频冒泡。
+    """
+
+    def __init__(
+        self,
+        ctx: GroupContext,
+        brain: Any,
+        delivery: DeliveryPipeline,
+        owner_router: OwnerCommandRouter,
+        *,
+        sleeper: SleepConsolidator | None = None,
+        checkin: BreezeCheckinClient | None = None,
+    ) -> None:
+        self.ctx = ctx
+        self.brain = brain
+        self.delivery = delivery
+        self.owner_router = owner_router
+        self.sleeper = sleeper
+        self.checkin = checkin
+
+    def run_storage_cleanup(self) -> None:
+        """每日维护：清理过期决策日志归档与过期 TTS 音频缓存。"""
+        try:
+            removed_logs = self.ctx.log_writer.cleanup_old_archives()
+            voice = self.ctx.voice
+            tts_dir = (
+                voice.output_dir
+                if voice is not None and hasattr(voice, "output_dir")
+                else Path("data/tts")
+            )
+            removed_tts = cleanup_old_tts_files(
+                tts_dir,
+                keep_days=self.ctx.settings.tts_keep_days,
+            )
+            if removed_logs or removed_tts:
+                print(
+                    f"[storage] 每日清理完成：过期日志 {removed_logs} 份，过期音频 {removed_tts} 个",
+                    flush=True,
+                )
+        except Exception as exc:
+            print(f"[storage] 每日清理异常（已忽略）: {exc!r}", flush=True)
+
+    @staticmethod
+    def _sleep_day_label(batch: list[ChatMessage]) -> str:
+        return datetime.fromtimestamp(batch[-1].ts_ms / 1000.0, tz=CST).strftime("%Y-%m-%d")
+
+    async def consolidate_from_l0(
+        self,
+        *,
+        trigger: str,
+        min_cursor_ms: int | None = None,
+    ) -> tuple[int, SleepReport | None, str]:
+        """从 L0 游标后取最多 SLEEP_BATCH_LIMIT 条原话整理一次；整理前自动快照，仅成功才推进游标。"""
+        if self.sleeper is None:
+            return 0, None, "睡眠整理器未启用。"
+        cursor = self.ctx.sleep_cursor_ms()
+        effective_cursor = max(cursor, min_cursor_ms) if min_cursor_ms is not None else cursor
+        batch = self.ctx.l0_store.messages_since(effective_cursor, limit=SLEEP_BATCH_LIMIT)
+        has_feedback = bool(self.ctx.workspace and self.ctx.workspace.read_pending_feedback())
+        if not batch and not has_feedback:
+            return 0, None, "没有新的未整理群聊，无需整理。"
+        day_label = (
+            self._sleep_day_label(batch)
+            if batch
+            else datetime.now(tz=CST).strftime("%Y-%m-%d")
+        )
+        print(f"[sleep] {trigger}：开始整理 {len(batch)} 条群聊…", flush=True)
+        if self.ctx.snapshots is not None:
+            try:
+                snap = self.ctx.snapshots.create_snapshot(reason=trigger)
+                print(f"[snapshot] 整理前已备份记忆台快照：{snap.snapshot_id}", flush=True)
+            except Exception as exc:
+                print(f"[snapshot] 整理前快照备份失败（不阻断整理）: {exc!r}", flush=True)
+        try:
+            report = await self.sleeper.consolidate(
+                batch, day_label=day_label, batch_size=35
+            )
+        except Exception as exc:
+            print(f"[sleep] {trigger}失败（游标未推进，下轮重试）: {exc!r}", flush=True)
+            return len(batch), None, f"睡眠整理失败：{exc!r}"
+        batches_run = int(getattr(report, "batches_run", 0) or 0)
+        failed_batches = int(getattr(report, "failed_batches", 0) or 0)
+        if batches_run > 0 and failed_batches >= batches_run:
+            print(f"[sleep] {trigger}全部批次调用/解析失败（游标未推进，下轮重试）", flush=True)
+            return len(batch), None, "睡眠整理全部批次失败，游标未推进，稍后重试。"
+        if batch:
+            self.ctx.l0_store.set_kv(SLEEP_CURSOR_KEY, str(batch[-1].ts_ms))
+            consumed_ids = {m.msg_id for m in batch}
+            self.ctx.day_buffer = [
+                m for m in self.ctx.day_buffer if m.msg_id not in consumed_ids
+            ]
+        return len(batch), report, "ok"
+
+    async def _notify_pending_habits_if_any(
+        self,
+        *,
+        trigger: str,
+        count: int,
+        report: SleepReport,
+    ) -> None:
+        """睡眠整理产出新待审习惯时，按需向主人私聊发送晨报摘要提示审批。"""
+        new_pending = list(getattr(report, "pending_habits", None) or [])
+        if not new_pending:
+            return
+        total_pending = (
+            len(self.ctx.workspace.load_pending_habits())
+            if self.ctx.workspace is not None
+            else len(new_pending)
+        )
+        summary = (
+            f"🌙 鲸鲸睡眠整理晨报（{trigger}）：整理 {count} 条群聊，"
+            f"新黑话 {len(report.added_jargon)} 条，更新群友卡 {len(report.updated_people)} 位，"
+            f"新增待审习惯 {len(new_pending)} 条（当前共 {total_pending} 条待审）。\n"
+            "私聊回「7 / 待审」查看并「采纳 / 驳回」。"
+        )
+        await self.owner_router.notify_owners(summary)
+
+    async def catch_up_sleep_if_needed(self, now: datetime | None = None) -> bool:
+        """启动 30 秒后：距上次整理超过 20 小时且有未整理消息，则补消化一批。"""
+        if self.sleeper is None:
+            return False
+        cur = to_cst(now) if now is not None else datetime.now(tz=CST)
+        cursor = self.ctx.sleep_cursor_ms()
+        cur_ms = int(cur.timestamp() * 1000)
+        if cur_ms - cursor < SLEEP_CATCHUP_GAP_SECONDS * 1000:
+            return False
+        min_cursor_ms = cur_ms - int(SLEEP_CATCHUP_MAX_AGE_SECONDS * 1000)
+        effective_cursor = max(cursor, min_cursor_ms)
+        if not self.ctx.l0_store.messages_since(effective_cursor, limit=1):
+            return False
+        async with self.ctx.sleep_lock:
+            count, report, status = await self.consolidate_from_l0(
+                trigger="启动补消化",
+                min_cursor_ms=min_cursor_ms,
+            )
+        if report is None:
+            if count:
+                print(f"[sleep] 启动补消化失败：{status}", flush=True)
+            return False
+        new_pending = list(getattr(report, "pending_habits", None) or [])
+        pending_log = f"，新增待审习惯 {len(new_pending)} 条" if new_pending else ""
+        print(
+            f"[sleep] 启动补消化完成：{count} 条群聊，新黑话 {len(report.added_jargon)} 条，"
+            f"更新群友卡 {len(report.updated_people)} 位{pending_log}",
+            flush=True,
+        )
+        await self._notify_pending_habits_if_any(trigger="启动补消化", count=count, report=report)
+        return True
+
+    async def run_manual_sleep(self) -> str:
+        if self.sleeper is None:
+            return "睡眠整理器未启用。"
+        if self.ctx.sleep_lock.locked():
+            return "睡眠整理正在进行中，请稍候再试。"
+        async with self.ctx.sleep_lock:
+            count, report, status = await self.consolidate_from_l0(trigger="手动整理")
+        if report is None:
+            return status
+        pending_habits = list(getattr(report, "pending_habits", None) or [])
+        updated_habits = list(getattr(report, "updated_habits", None) or [])
+        habits_part = ""
+        if pending_habits:
+            habits_part = f"，新增待审习惯 {len(pending_habits)} 条（回「7 / 待审」查看审批）"
+        elif updated_habits:
+            habits_part = f"，更新相处习惯 {len(updated_habits)} 条"
+        return (
+            f"离线整理完成：{count} 条群聊，"
+            f"新学黑话 {len(report.added_jargon)} 条，"
+            f"更新群友卡 {len(report.updated_people)} 位{habits_part}。"
+        )
+
+    async def sleep_loop(self) -> None:
+        """启动补消化 + 每日凌晨自动执行睡眠期离线固结（游标持久化在 L0）。"""
+        if self.sleeper is None:
+            return
+        try:
+            await asyncio.sleep(SLEEP_CATCHUP_DELAY_SECONDS)
+            await self.catch_up_sleep_if_needed()
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            print(f"[sleep] 启动补消化异常（已跳过）: {exc!r}", flush=True)
+        while True:
+            now = datetime.now(tz=CST)
+            target = now.replace(
+                hour=self.ctx.settings.sleep_hour,
+                minute=self.ctx.settings.sleep_minute,
+                second=0,
+                microsecond=0,
+            )
+            if target <= now:
+                target += timedelta(days=1)
+            wait_sec = (target - now).total_seconds()
+            try:
+                await asyncio.sleep(wait_sec)
+            except asyncio.CancelledError:
+                return
+            async with self.ctx.sleep_lock:
+                count, report, status = await self.consolidate_from_l0(trigger="定时整理")
+            retry_left = 2
+            while report is None and count > 0 and retry_left > 0:
+                print(
+                    f"[sleep] 定时整理失败：{status}，15 分钟后重试（剩余 {retry_left} 次）",
+                    flush=True,
+                )
+                try:
+                    await asyncio.sleep(900.0)
+                except asyncio.CancelledError:
+                    return
+                retry_left -= 1
+                async with self.ctx.sleep_lock:
+                    count, report, status = await self.consolidate_from_l0(trigger="定时重试")
+            self.run_storage_cleanup()
+            if report is None:
+                if count:
+                    print(f"[sleep] 定时整理最终失败：{status}", flush=True)
+                    alert = self.ctx.health.record_sleep_result(ok=False, detail=status)
+                    await self.owner_router.notify_owners(alert)
+                continue
+            new_pending = list(getattr(report, "pending_habits", None) or [])
+            health_detail = f"ok（新增待审习惯 {len(new_pending)} 条）" if new_pending else "ok"
+            self.ctx.health.record_sleep_result(ok=True, detail=health_detail)
+            pending_log = f"，新增待审习惯 {len(new_pending)} 条" if new_pending else ""
+            print(
+                f"[sleep] 完成：{count} 条群聊，新黑话 {len(report.added_jargon)} 条，"
+                f"更新群友卡 {len(report.updated_people)} 位{pending_log}",
+                flush=True,
+            )
+            await self._notify_pending_habits_if_any(trigger="定时整理", count=count, report=report)
+
+    async def run_checkin_once(self, now: datetime | None = None) -> BreezeCheckinResult | None:
+        """执行一次签到；当日已确认签到成功后直接内存跳过，不再打接口。"""
+        if self.checkin is None:
+            return None
+        cur = to_cst(now) if now is not None else datetime.now(tz=CST)
+        if self.ctx.checkin_done_day == cur.date():
+            return None
+        result = await self.checkin.run_once()
+        if result.checked and result.claimed and result.error_kind is None:
+            self.ctx.checkin_done_day = cur.date()
+            self.ctx.persist_state(cur)
+        alert = self.ctx.health.record_checkin_result(
+            error_kind=result.error_kind,
+            detail=result.message,
+        )
+        await self.owner_router.notify_owners(alert)
+        print(f"[checkin] {result.message}", flush=True)
+        return result
+
+    async def checkin_loop(self) -> None:
+        """极轻后台签到协程：启动 10 秒后先试一次，之后每 60 分钟检查一次。"""
+        if self.checkin is None:
+            return
+        try:
+            await asyncio.sleep(CHECKIN_INITIAL_DELAY_SECONDS)
+        except asyncio.CancelledError:
+            return
+        while True:
+            try:
+                await self.run_checkin_once()
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                print(f"[checkin] 签到任务异常（已跳过本轮）: {exc!r}", flush=True)
+            try:
+                await asyncio.sleep(CHECKIN_INTERVAL_SECONDS)
+            except asyncio.CancelledError:
+                return
+
+    async def maybe_cold_chat(self, now: datetime | None = None) -> bool:
+        """检查一次冷场门控；真正发起了一次主动起头才返回 True。"""
+        if not self.ctx.settings.proactive_enabled or self.ctx.muted:
+            return False
+        async with self.ctx.flush_lock:
+            if self.ctx.muted:
+                return False
+            now = to_cst(now) if now is not None else datetime.now(tz=CST)
+            if self.ctx.life is not None:
+                self.ctx.life.sync_schedule(now)
+                if self.ctx.life.state.asleep:
+                    return False
+                self.ctx.life.refresh_daily_events(now)
+            self.ctx.roll_proactive_day(now)
+
+            if self.ctx.rate_fuse.check_reason() is not None:
+                return False
+
+            window = list(self.ctx.recent)
+            if not window:
+                return False
+            last_message_at = datetime.fromtimestamp(window[-1].ts_ms / 1000.0, tz=CST)
+
+            if not should_start_cold_chat(
+                now,
+                last_message_at=last_message_at,
+                last_proactive_at=self.ctx.last_proactive_at,
+                proactive_count_today=self.ctx.proactive_count_today,
+                silence_minutes=self.ctx.settings.proactive_silence_minutes,
+                max_per_day=self.ctx.settings.proactive_max_per_day,
+            ):
+                return False
+
+            self.ctx.last_proactive_at = now
+            result = await self.brain.process_turn(
+                window,
+                addressed_to_self=False,
+                is_cold_chat=True,
+                before_ts_ms=int(time.time() * 1000),
+            )
+            if result.reply:
+                self.ctx.proactive_count_today += 1
+                print(
+                    f"[proactive] 群已安静，低频起头（今日第 {self.ctx.proactive_count_today} 次）",
+                    flush=True,
+                )
+            self.ctx.persist_state(now)
+            receipt = DeliveryReceipt(False)
+            if result.reply and not self.ctx.settings.shadow_mode:
+                try:
+                    receipt = await self.delivery.deliver(result, trigger_text=window[-1].text)
+                except Exception as exc:
+                    print(f"[proactive] 冷场外发失败: {exc!r}", flush=True)
+            record_turn_decision(
+                self.ctx,
+                result,
+                receipt,
+                latest_input=window[-1].rendered,
+                addressed=False,
+                cold_chat=True,
+            )
+            return bool(result.reply)
+
+    async def proactive_cold_loop(self) -> None:
+        """每 10 分钟看一眼是否够格冷场冒泡；深夜、刚聊过、超次数一律静默。"""
+        if not self.ctx.settings.proactive_enabled:
+            return
+        while True:
+            try:
+                await asyncio.sleep(PROACTIVE_CHECK_SECONDS)
+            except asyncio.CancelledError:
+                return
+            try:
+                await self.maybe_cold_chat()
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                print(f"[proactive] 冷场起头异常（已跳过本轮）: {exc!r}", flush=True)

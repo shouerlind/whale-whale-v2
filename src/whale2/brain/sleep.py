@@ -1,0 +1,375 @@
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+from whale2.legacy_db import ChatMessage
+from whale2.llm import LLMClient, LLMResponse, extract_json_object
+from whale2.memory.life import LifeController
+from whale2.memory.workspace import MemoryWorkspace
+
+SLEEP_SYSTEM_PROMPT = """你是鲸鲸的睡眠期离线记忆整理代理（Sleep-time Agent）。
+现在群里安静了，你离线阅读今天的一段群聊原话，并结合已有群友印象卡做增量合并与精简，只输出一个严格 JSON 对象：
+{
+  "new_jargon": [
+    {"term": "群内高频黑话/梗/常用工具简称", "meaning": "结合上下文归纳出的简短释义（不超过45字）"}
+  ],
+  "people_updates": [
+    {
+      "user_id": "群友id（取方括号里的id，不要填self）",
+      "nickname": "常用昵称",
+      "merged_notes": ["把该群友已有印象与今日新观察融合去重后的精炼条目，最多保留 8 条，每条不超过32字"]
+    }
+  ],
+  "daily_highlights": [
+    "今天群里发生的有意思的公共事件或新冒出来的群梗（1句不超过40字）"
+  ],
+  "habits_updates": [
+    "从[群友原始反馈记录]或本批群聊里群友明确纠正/教导/吐槽[self]的真实互动中提炼出的新建议「情境 → 做法」条目（每条不超过40字，写具体打算采用的做法，不写检讨认错稿；将进入待审队列由主人确认；无明确证据时务必返回 []）"
+  ]
+}
+
+严格规则：
+1. 黑话挖掘（Jargon Miner）：只提取有明确多次上下文证据、以后在群里还会用到的黑话、谐音梗或工具简称；一次性人名/普通名词/猜不准的不要写；**绝不要把群内其他机器人的名字、ID 或唤醒前缀（见[群背景与已知机器人]）误学成群友简称或黑话**。
+2. 人物卡增量更新（Speaker-centered Compaction）：**只输出本批群聊中有实质新观察、新进展的群友**；如果某群友的[已有印象卡]在本批里没有值得新增或修订的新内容，**直接省略，不要把旧卡原样重抄进 people_updates**！需要更新时结合旧卡融合去重，总数严格不超过 8 条；绝不把 A 的事安到 B 头上；忽略只有一两句水话的路人。
+3. 习惯自省（Feedback / Self-Interaction → Pending Habits）：优先从[群友原始反馈记录]提炼；即使没有原始反馈记录，若[本批群聊原话]里出现群友明确纠正、打假、教导或吐槽 `[self]` 发言的真实互动（如指出鲸鲸瞎编、记错事实、复读、插话突兀），也可对照[已有生效相处习惯]和[当前待审习惯]，提炼 0–1 条尚未出现过的新建议写入 habits_updates；写清「遇到什么情境 → 具体怎么做」（如「被问用什么语音合成 → 不确定的技术细节别瞎编，直接说不太清楚」），绝不写「严禁/必须/下次注意」式空洞口号。没有明确纠偏/教导证据时返回 []，切勿硬凑。
+4. 防回环（Anti Recall-loop）：绝对不要把机器人自己念叨的生活琐事（如上课、食堂吃饭、烫嘴）写进长期记忆或大事记。
+5. 没有值得记录的内容时，对应数组返回 []。
+6. JSON 格式铁律：所有字符串值内部严禁出现英文双引号 "，需要引用请一律用中文「」引号。"""
+
+
+def _dedupe_notes(notes: list[str], max_items: int = 8) -> list[str]:
+    """代码层硬去重兜底：去掉高度相似/重复条目并严格限制单卡条目数。"""
+    cleaned: list[str] = []
+    seen_norm: set[str] = set()
+    for raw in notes:
+        item = raw.lstrip("-•* ").strip()
+        if not item:
+            continue
+        norm = re.sub(r"[\s，。、；：！？\"'“”‘’（）()]+", "", item.lower())
+        if not norm or norm in seen_norm:
+            continue
+        # 防止子串重复
+        if any(norm in prev or prev in norm for prev in seen_norm if min(len(norm), len(prev)) >= 8):
+            continue
+        seen_norm.add(norm)
+        cleaned.append(item)
+        if len(cleaned) >= max_items:
+            break
+    return cleaned
+
+
+def _format_parse_error_detail(resp: LLMResponse, exc: Exception) -> str:
+    """格式化睡眠整理 JSON 解析失败诊断摘要（含总长度、finish_reason、token 与出错片段）。"""
+    content = resp.content or ""
+    total_len = len(content)
+    finish_reason = getattr(resp, "finish_reason", "") or "-"
+    usage = resp.usage if isinstance(resp.usage, dict) else {}
+    completion_tokens = usage.get("completion_tokens", "-")
+    if total_len <= 200:
+        snippet_part = f"raw={content!r}"
+    else:
+        pos = getattr(exc, "pos", None) if isinstance(exc, json.JSONDecodeError) else None
+        if isinstance(pos, int) and 0 <= pos <= total_len:
+            near = content[max(0, pos - 50) : min(total_len, pos + 50)]
+            snippet_part = (
+                f"head={content[:80]!r} near={near!r} tail={content[-60:]!r}"
+            )
+        else:
+            snippet_part = f"head={content[:100]!r} tail={content[-80:]!r}"
+    return (
+        f"len={total_len} finish={finish_reason!r} "
+        f"comp_tokens={completion_tokens} {snippet_part}"
+    )
+
+
+@dataclass
+class SleepReport:
+    added_jargon: list[str] = field(default_factory=list)
+    updated_people: list[str] = field(default_factory=list)
+    updated_habits: list[str] = field(default_factory=list)
+    pending_habits: list[str] = field(default_factory=list)
+    daily_highlights: list[str] = field(default_factory=list)
+    filtered_loop_messages: int = 0
+    batches_run: int = 0
+    failed_batches: int = 0
+    latency_ms: int = 0
+
+
+class SleepConsolidator:
+    """
+    睡眠期离线固结（Letta Sleep-time Compute + MaiBot Jargon Miner + OpenClaw Daily Log & 防回环）：
+    - 在空闲或夜间分批消化群聊原话，不抢热路径延迟；
+    - 过滤已消费的生活琐事，防止 Recall-loop 污染长期记忆；
+    - 读取旧人物卡做语义融合去重并限制单卡最多 8 条，长期运行不膨胀。
+    """
+
+    def __init__(
+        self,
+        llm: LLMClient,
+        workspace: MemoryWorkspace,
+        life: LifeController,
+        *,
+        model: str,
+        disable_thinking: bool = True,
+        max_notes_per_person: int = 8,
+        peer_bot_ids: set[str] | None = None,
+        peer_bot_names: set[str] | None = None,
+        parse_retries: int = 1,
+    ) -> None:
+        self.llm = llm
+        self.workspace = workspace
+        self.life = life
+        self.model = model
+        self.disable_thinking = disable_thinking
+        self.max_notes_per_person = max_notes_per_person
+        self.parse_retries = max(0, int(parse_retries))
+        # 默认空集合，由外部配置（Settings.peer_bot_ids / peer_bot_names）注入
+        self.peer_bot_ids = set(peer_bot_ids) if peer_bot_ids is not None else set()
+        self.peer_bot_names = (
+            {name.strip().upper() for name in peer_bot_names if name.strip()}
+            if peer_bot_names is not None
+            else set()
+        )
+
+    def _is_peer_bot(self, message: ChatMessage) -> bool:
+        """按 QQ 号与昵称识别同类/播报机器人：英文名精确匹配，中文名子串匹配。"""
+        if message.user_id in self.peer_bot_ids:
+            return True
+        nick_upper = message.nickname.strip().upper()
+        for name in self.peer_bot_names:
+            if (nick_upper == name) if name.isascii() else (name in nick_upper):
+                return True
+        return False
+
+    async def consolidate(
+        self,
+        messages: list[ChatMessage],
+        *,
+        day_label: str | None = None,
+        batch_size: int = 120,
+    ) -> SleepReport:
+        report = SleepReport()
+        clean_entries: list[tuple[str, str]] = []
+        for m in messages:
+            if m.is_self and self.life.is_recall_loop_text(m.text):
+                report.filtered_loop_messages += 1
+                continue
+            # 跳过群内其他 bot（如聊天/播报机器人），减少噪音与避免写入人物印象卡
+            if self._is_peer_bot(m):
+                continue
+            if not (m.text or "").strip() and not (m.media_summary or "").strip():
+                continue
+            uid_tag = "self" if m.is_self else m.user_id
+            line = m.rendered
+            if len(line) > 150:
+                line = line[:150] + "…"
+            clean_entries.append((uid_tag, f"[{uid_tag}] {line}"))
+
+        pending_feedback = self.workspace.read_pending_feedback()
+        existing_habits = self.workspace.load_habits(max_items=12)
+        existing_pending_habits = self.workspace.load_pending_habits()
+        if not clean_entries and not pending_feedback:
+            return report
+
+        batches = (
+            [clean_entries[offset : offset + batch_size] for offset in range(0, len(clean_entries), batch_size)]
+            if clean_entries
+            else [[]]
+        )
+        feedback_consumed = False
+        group_vibe = self.workspace.group_vibe
+        bot_names_line = (
+            "已知群内其他机器人（发言已过滤，切勿把它们的名字或唤醒前缀误学成黑话/群友简称）："
+            + "、".join(sorted(self.peer_bot_names))
+            if self.peer_bot_names
+            else ""
+        )
+
+        for batch_idx, batch in enumerate(batches):
+            report.batches_run += 1
+
+            batch_uids = list(dict.fromkeys(uid for uid, _ in batch if uid != "self"))
+            existing_cards = self.workspace.render_active_people(batch_uids, max_people=10)
+            existing_jargon = self.workspace.list_jargon_terms(max_terms=150)
+
+            user_parts: list[str] = []
+            if group_vibe or bot_names_line:
+                bg_lines = [part for part in (group_vibe, bot_names_line) if part]
+                user_parts.append("[群背景与已知机器人]\n" + "\n".join(bg_lines))
+            if existing_jargon:
+                user_parts.append(
+                    "[已有黑话词条（勿重复输出或改写同义词）]\n" + ", ".join(existing_jargon)
+                )
+            if existing_cards:
+                user_parts.append(f"[本批活跃群友已有印象卡（请融合去重后输出）]\n{existing_cards}")
+            batch_has_self = any(uid == "self" for uid, _ in batch)
+            want_habit_review = (batch_idx == 0 and bool(pending_feedback)) or batch_has_self
+            if want_habit_review:
+                if existing_habits:
+                    user_parts.append(
+                        "[已有生效相处习惯 HABITS.md（勿重复输出）]\n"
+                        + "\n".join(f"- {h}" for h in existing_habits)
+                    )
+                if existing_pending_habits:
+                    user_parts.append(
+                        "[当前待审习惯 HABITS_PENDING.md（勿重复输出）]\n"
+                        + "\n".join(f"- {item.rule}" for item in existing_pending_habits)
+                    )
+            if batch_idx == 0 and pending_feedback:
+                user_parts.append(
+                    "[今日群友原始反馈记录（请提炼新增「情境 → 做法」写入 habits_updates 待审）]\n"
+                    + "\n".join(f"- {fb}" for fb in pending_feedback[-30:])
+                )
+            if batch:
+                user_parts.append("[本批群聊原话]\n" + "\n".join(line for _, line in batch))
+
+            prompt_messages = [
+                {"role": "system", "content": SLEEP_SYSTEM_PROMPT},
+                {"role": "user", "content": "\n\n".join(user_parts)},
+            ]
+            data: dict[str, Any] | None = None
+            max_attempts = 1 + self.parse_retries
+            for attempt in range(max_attempts):
+                try:
+                    resp = await self.llm.chat(
+                        prompt_messages,
+                        model=self.model,
+                        temperature=0.2,
+                        max_tokens=4096,
+                        disable_thinking=self.disable_thinking,
+                        json_mode=False,
+                    )
+                except Exception as exc:
+                    report.failed_batches += 1
+                    print(f"  [sleep batch {report.batches_run} error] {exc!r}", flush=True)
+                    data = None
+                    break
+                report.latency_ms += resp.latency_ms
+
+                try:
+                    data = extract_json_object(resp.content)
+                    break
+                except Exception as exc:
+                    detail = _format_parse_error_detail(resp, exc)
+                    if attempt + 1 < max_attempts:
+                        print(
+                            f"  [sleep batch {report.batches_run} parse retry] {exc!r} ({detail})",
+                            flush=True,
+                        )
+                        continue
+                    report.failed_batches += 1
+                    print(
+                        f"  [sleep batch {report.batches_run} parse error] {exc!r} ({detail})",
+                        flush=True,
+                    )
+                    data = None
+                    break
+
+            if data is None:
+                continue
+
+            for item in data.get("new_jargon") or []:
+                term = str(item.get("term") or "").strip()
+                meaning = str(item.get("meaning") or "").strip()
+                if term and meaning and self.workspace.upsert_jargon(term, meaning, source="群内归纳"):
+                    report.added_jargon.append(term)
+
+            for p in data.get("people_updates") or []:
+                uid = str(p.get("user_id") or "").strip()
+                nick = str(p.get("nickname") or uid).strip()
+                # 兼容新版 merged_notes 与旧版 notes 字段
+                raw_notes = p.get("merged_notes") or p.get("notes") or []
+                notes = _dedupe_notes(
+                    [str(n) for n in raw_notes],
+                    max_items=self.max_notes_per_person,
+                )
+                if not uid or uid.lower() == "self" or not notes:
+                    continue
+
+                if p.get("merged_notes"):
+                    final_notes = notes
+                else:
+                    existing = self.workspace.read_person(uid)
+                    old_lines = [
+                        line[2:].strip()
+                        for line in existing.splitlines()
+                        if line.startswith("- ")
+                    ]
+                    final_notes = _dedupe_notes(
+                        old_lines + notes,
+                        max_items=self.max_notes_per_person,
+                    )
+
+                header = f"# {nick}（{uid}）\n\n"
+                body = "\n".join(f"- {n}" for n in final_notes)
+                self.workspace.write_person(uid, header + body)
+                if uid not in report.updated_people:
+                    report.updated_people.append(uid)
+
+            for hl in data.get("daily_highlights") or []:
+                hl_str = str(hl).strip()
+                if hl_str and hl_str not in report.daily_highlights:
+                    report.daily_highlights.append(hl_str)
+
+            if want_habit_review:
+                raw_habits = data.get("habits_updates") or []
+                if isinstance(raw_habits, list):
+                    from_feedback = batch_idx == 0 and bool(pending_feedback)
+                    default_evidence = (
+                        "；".join(pending_feedback[-2:])
+                        if from_feedback
+                        else "夜间群聊复盘（群友与鲸鲸互动自动提炼）"
+                    )
+                    max_batch_habits = 6 if from_feedback else 2
+                    candidates: list[str | dict[str, str]] = []
+                    for raw_item in raw_habits[:max_batch_habits]:
+                        if isinstance(raw_item, dict):
+                            candidates.append(
+                                {
+                                    "rule": str(raw_item.get("rule") or raw_item.get("habit") or ""),
+                                    "evidence": str(raw_item.get("evidence") or default_evidence),
+                                }
+                            )
+                        else:
+                            text_item = str(raw_item).strip()
+                            if text_item:
+                                candidates.append(text_item)
+                    if candidates:
+                        added_pending = self.workspace.add_pending_habits(
+                            candidates,
+                            evidence=default_evidence,
+                            created_date=day_label,
+                        )
+                        if added_pending:
+                            report.pending_habits.extend(item.rule for item in added_pending)
+                            existing_pending_habits = self.workspace.load_pending_habits()
+                    if from_feedback:
+                        feedback_consumed = True
+
+        if feedback_consumed:
+            self.workspace.clear_pending_feedback()
+
+        if day_label and report.daily_highlights:
+            daily_dir = self.workspace.root / "DAILY"
+            daily_dir.mkdir(parents=True, exist_ok=True)
+            daily_file = daily_dir / f"{day_label}.md"
+            old_highlights: list[str] = []
+            if daily_file.exists():
+                old_highlights = [
+                    line[2:].strip()
+                    for line in daily_file.read_text(encoding="utf-8").splitlines()
+                    if line.startswith("- ") and line[2:].strip()
+                ]
+            merged_highlights = _dedupe_notes(
+                old_highlights + report.daily_highlights,
+                max_items=25,
+            )
+            content = f"# 群聊大事记 · {day_label}\n\n" + "\n".join(
+                f"- {h}" for h in merged_highlights
+            )
+            daily_file.write_text(content + "\n", encoding="utf-8")
+
+        return report

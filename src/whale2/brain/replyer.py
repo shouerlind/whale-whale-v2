@@ -1,0 +1,179 @@
+from __future__ import annotations
+
+import re
+
+from whale2.brain.planner import format_cst_now, format_partitioned_chat
+from whale2.legacy_db import ChatMessage
+from whale2.llm import LLMClient
+from whale2.memory.store import tokenize_for_fts
+from whale2.memory.workspace import MemoryWorkspace
+
+# 兜底剥离舞台剧本式前缀，例如「（在上课，偷偷看一眼）」「(悄悄回)」
+_STAGE_PREFIX_RE = re.compile(r"^\s*[（(][^）)]{1,24}[）)]\s*")
+# 兜底剥离模型误吐的自身名字前缀
+_SELF_PREFIX_RE = re.compile(r"^\s*(?:鲸鲸(?:\(我\))?\s*[：:]\s*)+")
+_ECHO_LEADING_SEP_CHARS = " \t\r\n，,。、；;：:！？!?~～—-…."
+
+
+def sanitize_reply(raw: str) -> str:
+    """极轻底线清洗：不改语风，只清除剧本括号前缀和多余引号。"""
+    text = raw.strip()
+    text = _SELF_PREFIX_RE.sub("", text)
+    text = _STAGE_PREFIX_RE.sub("", text)
+    if len(text) >= 2 and text[0] in {'"', "“", "'"} and text[-1] in {'"', "”", "'"}:
+        text = text[1:-1].strip()
+    return text
+
+
+def strip_echoed_prefix(
+    reply: str,
+    reference_texts: list[str],
+    *,
+    min_ref_len: int = 6,
+    min_rest_len: int = 4,
+) -> str:
+    """
+    轻量保守去复读开头：仅当回复原封不动把群友一整句（>=6字）照抄在最前面、
+    且剥离后仍剩余完整自然短句（>=4字）时，剥掉照抄的前缀，绝不误伤正常提及的短词。
+    """
+    text = (reply or "").strip()
+    if len(text) < min_ref_len + min_rest_len:
+        return text
+    lowered = text.lower()
+    for raw_ref in reference_texts:
+        ref = (raw_ref or "").strip()
+        if len(ref) < min_ref_len:
+            continue
+        if lowered.startswith(ref.lower()):
+            rest = text[len(ref) :].lstrip(_ECHO_LEADING_SEP_CHARS)
+            if len(rest) >= min_rest_len:
+                return rest
+    return text
+
+
+def is_repetitive_reply(
+    candidate: str,
+    recent_self_texts: list[str],
+    *,
+    threshold: float = 0.55,
+) -> bool:
+    """
+    发群前确定性物理刹车（借鉴 Horon「门禁优于软叮嘱」）：
+    基于中英混合 bigram/词集重合率拦截原地车轱辘复读，避免连续几句反复念同一旧梗。
+    """
+    cand_tokens = set(tokenize_for_fts(candidate or "", max_tokens=48).split())
+    if len(cand_tokens) < 3:
+        return False
+    for prev in recent_self_texts:
+        prev_tokens = set(tokenize_for_fts(prev or "", max_tokens=48).split())
+        if len(prev_tokens) < 3:
+            continue
+        overlap = len(cand_tokens & prev_tokens) / len(cand_tokens)
+        if overlap >= threshold:
+            return True
+    return False
+
+
+class Replyer:
+    """
+    热路径表达器：
+    - 固定前缀：SOUL.md + GROUP.md（稳定可吃前缀缓存）
+    - 动态拼装：仅拼当场说话群友的 PEOPLE 卡 + 命中的 JARGON + 后台查梗结果 + 最近原话
+    - 物理隔离：默认完全不包含课表与历史生活琐事，除非 LifeController 显式放行
+    """
+
+    def __init__(
+        self,
+        llm: LLMClient,
+        workspace: MemoryWorkspace,
+        *,
+        model: str,
+        disable_thinking: bool = True,
+    ) -> None:
+        self.llm = llm
+        self.workspace = workspace
+        self.model = model
+        self.disable_thinking = disable_thinking
+
+    def build_system_prompt(self) -> str:
+        return (
+            f"{self.workspace.soul}\n\n"
+            f"{self.workspace.group_vibe}\n\n"
+            "## 输出要求\n"
+            "- 直接输出你要发到群里的那一句话，不要解释，不要加引号，不要加角色名前缀，不要写「（正在上课）」之类的括号动作。\n"
+            "- 默认 6 到 22 字为佳，自然顺着群友的话接，不要整句照抄群友原话当开头，也不要自称「上课睡着」或生硬转移到自己身上。"
+        ).strip()
+
+    async def generate(
+        self,
+        recent_messages: list[ChatMessage],
+        *,
+        angle: str,
+        lookup_context: str | None = None,
+        life_hint: str | None = None,
+        reply_to_target: str | None = None,
+        voice_requested: bool = False,
+        is_cold_chat: bool = False,
+    ) -> tuple[str, int]:
+        window = recent_messages[-30:]
+        partitioned_chat = format_partitioned_chat(window, numbered=False)
+        active_uids = [m.user_id for m in reversed(window) if not m.is_self]
+        people_cards = self.workspace.render_active_people(active_uids, max_people=5)
+        jargon_hits = self.workspace.match_jargon_in_text(partitioned_chat)
+        habits_text = self.workspace.render_habits()
+        recent_daily = self.workspace.render_recent_daily(days=2, max_items_per_day=5)
+
+        user_parts: list[str] = [f"[当前北京时间] {format_cst_now()}"]
+        if people_cards:
+            user_parts.append(f"[在场群友印象]\n{people_cards}")
+        if habits_text:
+            user_parts.append(f"[近期记住的相处习惯（群友教过的偏好与分寸）]\n{habits_text}")
+        if recent_daily:
+            user_parts.append(
+                f"[近两日群聊大事记（仅供跨天记事参考，没人提时绝不生硬搬出来）]\n{recent_daily}"
+            )
+        if jargon_hits:
+            user_parts.append("[群内黑话参考]\n" + "\n".join(f"- {j}" for j in jargon_hits))
+        if lookup_context:
+            user_parts.append(f"[你刚默默查到的背景，自然融入别显摆查过资料]\n{lookup_context}")
+        if life_hint:
+            user_parts.append(f"[按需近况参考]\n{life_hint}")
+        if reply_to_target and not is_cold_chat:
+            user_parts.append(
+                f"[本次精准引用目标]\n{reply_to_target}\n"
+                "（系统会在 QQ 上直接引用上面这条消息发送，请紧扣这条消息自然回应，不要串台去接另一条话题，也不要整句照抄它的开头。）"
+            )
+        if voice_requested:
+            user_parts.append(
+                "[语音条提示] 对方明确想听你发语音，系统会自动把你这句话合成语音发出；"
+                "请直接自然说一句 6–18 字的软糯短话，不要说「发不了语音/害羞不发」。"
+            )
+        if angle:
+            user_parts.append(f"[你想接话的角度]\n{angle}")
+        if is_cold_chat:
+            user_parts.append(
+                f"{partitioned_chat}\n\n"
+                "群里安静了一阵，请按[你想接话的角度]（如有[按需近况参考]可自然带一句）随口抛一条 8–22 字的轻松短句冒个泡，不要复述很久前的旧消息："
+            )
+        else:
+            user_parts.append(
+                f"{partitioned_chat}\n\n"
+                "请只围绕[刚才新冒出来的消息]直接输出鲸鲸现在发的这一条短句（不要整句照抄群友原话当开头，不要复述图片说明，不要回头念旧梗）："
+            )
+
+        resp = await self.llm.chat(
+            [
+                {"role": "system", "content": self.build_system_prompt()},
+                {"role": "user", "content": "\n\n".join(user_parts)},
+            ],
+            model=self.model,
+            temperature=0.82,
+            max_tokens=140,
+            disable_thinking=self.disable_thinking,
+            json_mode=False,
+        )
+        cleaned = sanitize_reply(resp.content)
+        if cleaned and not is_cold_chat:
+            recent_refs = [m.text for m in window[-4:] if not m.is_self and (m.text or "").strip()]
+            cleaned = strip_echoed_prefix(cleaned, recent_refs)
+        return cleaned, resp.latency_ms
