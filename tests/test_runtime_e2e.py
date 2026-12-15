@@ -1538,3 +1538,32 @@ async def test_flush_skips_self_last_message_and_voice_failure_falls_back_to_tex
     assert entry["delivered"] is True
     assert "voice" not in entry
     l0.close()
+
+
+async def test_onebot11_send_group_image_uses_base64_for_existing_file(tmp_path: Path) -> None:
+    import base64
+
+    class FakeWS:
+        def __init__(self) -> None:
+            self.payloads: list[dict[str, Any]] = []
+
+        async def send(self, raw: str) -> None:
+            self.payloads.append(json.loads(raw))
+
+    client = OneBot11Client("ws://127.0.0.1:3001", self_id="10001", target_group_id="100000001")
+    fake_ws = FakeWS()
+    client._ws = fake_ws  # type: ignore[assignment]
+
+    img = tmp_path / "sticker.png"
+    raw_bytes = b"\x89PNG\r\n\x1a\nfake-image-bytes"
+    img.write_bytes(raw_bytes)
+
+    await client.send_group_image("100000001", img)
+    assert len(fake_ws.payloads) == 1
+    sent_file = fake_ws.payloads[0]["params"]["message"][0]["data"]["file"]
+    assert sent_file.startswith("base64://")
+    assert base64.b64decode(sent_file.removeprefix("base64://")) == raw_bytes
+
+    missing = tmp_path / "missing.png"
+    await client.send_group_image("100000001", missing)
+    assert fake_ws.payloads[1]["params"]["message"][0]["data"]["file"].startswith("file:///")

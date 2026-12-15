@@ -451,6 +451,11 @@ class OneBot11Client:
     ) -> str | None:
         if self._ws is None:
             raise RuntimeError("OneBot 11 WebSocket 未连接，无法发送图片")
+        # 优先使用 base64:// 直传图片字节，兼容 Docker / WSL2 / 远程协议端等跨容器沙箱环境
+        file_ref = image_path.resolve().as_uri()
+        if image_path.is_file():
+            b64 = base64.b64encode(image_path.read_bytes()).decode("ascii")
+            file_ref = f"base64://{b64}"
         echo = f"whale2_image_{int(time.time() * 1000)}"
         action = {
             "action": "send_group_msg",
@@ -459,7 +464,7 @@ class OneBot11Client:
                 "message": [
                     {
                         "type": "image",
-                        "data": {"file": image_path.resolve().as_uri()},
+                        "data": {"file": file_ref},
                     }
                 ],
             },
