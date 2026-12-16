@@ -779,7 +779,19 @@ async def test_e2e_fake_onebot_ws_shadow_and_live_modes(tmp_path: Path) -> None:
 
         try:
             async for raw in ws:
-                received_actions.append(json.loads(raw))
+                req = json.loads(raw)
+                received_actions.append(req)
+                if req.get("echo"):
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "status": "ok",
+                                "retcode": 0,
+                                "data": {"message_id": 9001},
+                                "echo": req["echo"],
+                            }
+                        )
+                    )
                 got_action.set()
         except Exception:
             pass
@@ -1543,14 +1555,19 @@ async def test_flush_skips_self_last_message_and_voice_failure_falls_back_to_tex
 async def test_onebot11_send_group_image_uses_base64_for_existing_file(tmp_path: Path) -> None:
     import base64
 
+    client = OneBot11Client("ws://127.0.0.1:3001", self_id="10001", target_group_id="100000001")
+
     class FakeWS:
         def __init__(self) -> None:
             self.payloads: list[dict[str, Any]] = []
 
         async def send(self, raw: str) -> None:
-            self.payloads.append(json.loads(raw))
+            req = json.loads(raw)
+            self.payloads.append(req)
+            fut = client._pending_calls.get(req.get("echo", ""))
+            if fut is not None and not fut.done():
+                fut.set_result({"status": "ok", "retcode": 0, "echo": req["echo"]})
 
-    client = OneBot11Client("ws://127.0.0.1:3001", self_id="10001", target_group_id="100000001")
     fake_ws = FakeWS()
     client._ws = fake_ws  # type: ignore[assignment]
 
@@ -1567,3 +1584,81 @@ async def test_onebot11_send_group_image_uses_base64_for_existing_file(tmp_path:
     missing = tmp_path / "missing.png"
     await client.send_group_image("100000001", missing)
     assert fake_ws.payloads[1]["params"]["message"][0]["data"]["file"].startswith("file:///")
+
+
+async def test_onebot11_send_ack_rejects_offline_and_probe_detects_qq_offline(
+    tmp_path: Path,
+) -> None:
+    import pytest
+
+    client = OneBot11Client("ws://127.0.0.1:3001", self_id="10001", target_group_id="100000001")
+    online_flag = {"online": False}
+
+    class FakeOfflineWS:
+        async def send(self, raw: str) -> None:
+            req = json.loads(raw)
+            echo = req.get("echo", "")
+            fut = client._pending_calls.get(echo)
+            if fut is None or fut.done():
+                return
+            if req.get("action") == "get_status":
+                fut.set_result(
+                    {
+                        "status": "ok",
+                        "retcode": 0,
+                        "data": {"online": online_flag["online"], "good": True},
+                        "echo": echo,
+                    }
+                )
+            else:
+                fut.set_result(
+                    {
+                        "status": "failed",
+                        "retcode": 1200,
+                        "wording": "Direct client not logged in",
+                        "echo": echo,
+                    }
+                )
+
+    client._ws = FakeOfflineWS()  # type: ignore[assignment]
+
+    # 1. 文字外发被协议端 retcode=1200 拒绝时必须抛错，绝不假装成功
+    with pytest.raises(RuntimeError, match="retcode=1200"):
+        await client.send_group_message("100000001", "在吗")
+
+    # 2. 经由 runtime 外发失败时：不记 L0、不扣配额、shadow_log 标 delivered=False 且立刻标 qq_online=False
+    settings = Settings(
+        _env_file=None,
+        group_id="100000001",
+        self_id="10001",
+        shadow_mode=False,
+        shadow_log_path=tmp_path / "offline.jsonl",
+        debounce_seconds=30.0,
+        min_gap_seconds=0.0,
+        vision_enabled=False,
+    )
+    l0 = L0Store(":memory:")
+    runtime = WhaleRuntime(settings, client, ScriptedBrain("我在呀"), l0)
+    now_ms = int(time.time() * 1000)
+    await runtime.handle_incoming(
+        IncomingMessage("m1", "100000001", "u1", "阿哲", "@鲸鲸 在吗", now_ms, mentions=["10001"])
+    )
+    if runtime._debounce_task is not None:
+        runtime._debounce_task.cancel()
+    await runtime.flush_pending()
+
+    assert runtime.health.qq_online is False
+    assert runtime.ctx.sent_count_today == 0
+    assert all(not m.is_self for m in runtime._recent)
+    logged = json.loads((tmp_path / "offline.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert logged["delivered"] is False
+
+    # 3. 定时探活识别 online=false -> online=true 恢复，且离线期间跳过冷场破冰
+    assert await runtime.scheduler.probe_onebot_health_once() is False
+    assert runtime.health.qq_online is False
+    assert await runtime.scheduler.maybe_cold_chat() is False
+
+    online_flag["online"] = True
+    assert await runtime.scheduler.probe_onebot_health_once() is True
+    assert runtime.health.qq_online is True
+    l0.close()

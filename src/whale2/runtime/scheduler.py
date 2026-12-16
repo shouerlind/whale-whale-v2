@@ -24,6 +24,10 @@ PROACTIVE_ACTIVE_END = clock_time(23, 0)
 CHECKIN_INITIAL_DELAY_SECONDS = 10.0
 CHECKIN_INTERVAL_SECONDS = 3600.0
 
+# OneBot / QQ 在线探活：启动 15 秒后首次探活，之后每 3 分钟查一次 get_status，消除「假绿灯」
+HEALTH_PROBE_INITIAL_DELAY_SECONDS = 15.0
+HEALTH_PROBE_INTERVAL_SECONDS = 180.0
+
 # 睡眠期记忆固结：L0 持久游标键与单次整理上限（覆盖日均 1100-2000 条全量群聊，启动补消化最多回看 48 小时）
 SLEEP_BATCH_LIMIT = 2000
 SLEEP_CATCHUP_DELAY_SECONDS = 30.0
@@ -340,6 +344,9 @@ class BackgroundScheduler:
         """检查一次冷场门控；真正发起了一次主动起头才返回 True。"""
         if not self.ctx.settings.proactive_enabled or self.ctx.muted:
             return False
+        if self.ctx.health.qq_online is False:
+            print("[proactive] QQ 登录态已离线，跳过本轮冷场破冰", flush=True)
+            return False
         async with self.ctx.flush_lock:
             if self.ctx.muted:
                 return False
@@ -376,19 +383,19 @@ class BackgroundScheduler:
                 is_cold_chat=True,
                 before_ts_ms=int(time.time() * 1000),
             )
-            if result.reply:
-                self.ctx.proactive_count_today += 1
-                print(
-                    f"[proactive] 群已安静，低频起头（今日第 {self.ctx.proactive_count_today} 次）",
-                    flush=True,
-                )
-            self.ctx.persist_state(now)
             receipt = DeliveryReceipt(False)
             if result.reply and not self.ctx.settings.shadow_mode:
                 try:
                     receipt = await self.delivery.deliver(result, trigger_text=window[-1].text)
                 except Exception as exc:
                     print(f"[proactive] 冷场外发失败: {exc!r}", flush=True)
+            if result.reply and (self.ctx.settings.shadow_mode or receipt.delivered):
+                self.ctx.proactive_count_today += 1
+                print(
+                    f"[proactive] 群已安静，低频起头（今日第 {self.ctx.proactive_count_today} 次）",
+                    flush=True,
+                )
+            self.ctx.persist_state(now)
             record_turn_decision(
                 self.ctx,
                 result,
@@ -414,3 +421,64 @@ class BackgroundScheduler:
                 return
             except Exception as exc:
                 print(f"[proactive] 冷场起头异常（已跳过本轮）: {exc!r}", flush=True)
+
+    async def probe_onebot_health_once(self) -> bool | None:
+        """探测一次 OneBot WebSocket 连接与 QQ 登录态，更新 HealthMonitor。"""
+        channel = self.delivery.channel
+        connected = getattr(channel, "is_connected", None)
+        if connected is False:
+            self.ctx.health.record_onebot_disconnected("OneBot 11 WebSocket 未连接")
+            return False
+        probe = getattr(channel, "get_online_status", None)
+        if not callable(probe):
+            return None
+        online, detail = await probe()
+        if online is True:
+            if self.ctx.health.qq_online is False:
+                print("[health] QQ 登录态已恢复在线（online=true）", flush=True)
+            self.ctx.health.record_onebot_connected()
+            self.ctx.health.record_qq_online_status(online=True)
+            return True
+        if online is False:
+            was_offline = self.ctx.health.qq_online is False
+            self.ctx.health.record_onebot_connected()
+            alert = self.ctx.health.record_qq_online_status(online=False, detail=detail)
+            if not was_offline:
+                print(
+                    f"[health] ⚠️ LLBot 端口在线但 QQ 已掉线（{detail or 'online=false'}），请检查 LLBot 登录态！",
+                    flush=True,
+                )
+            if alert:
+                print(f"[alert] {alert}", flush=True)
+            return False
+        self.ctx.health.record_onebot_disconnected(detail or "OneBot get_status 无响应")
+        return None
+
+    async def health_probe_loop(self) -> None:
+        """定期探测 OneBot get_status.online，及时暴露端口通但 QQ 掉线的假绿灯。"""
+        if not callable(getattr(self.delivery.channel, "get_online_status", None)):
+            return
+        try:
+            await asyncio.sleep(HEALTH_PROBE_INITIAL_DELAY_SECONDS)
+        except asyncio.CancelledError:
+            return
+        while True:
+            try:
+                await self.probe_onebot_health_once()
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                print(f"[health] OneBot 在线探活异常（已跳过本轮）: {exc!r}", flush=True)
+            try:
+                await asyncio.sleep(HEALTH_PROBE_INTERVAL_SECONDS)
+            except asyncio.CancelledError:
+                return
+
+    def spawn_tasks(self) -> list[asyncio.Task[Any]]:
+        """统一拉起所有后台周期协程，保持 runner.py 精简。"""
+        return [
+            asyncio.create_task(self.sleep_loop()),
+            asyncio.create_task(self.proactive_cold_loop()),
+            asyncio.create_task(self.checkin_loop()),
+            asyncio.create_task(self.health_probe_loop()),
+        ]

@@ -2026,9 +2026,15 @@
 
       const svcs = s.services || {};
       const ll = svcs.llbot || {}, mp = svcs.magpie || {};
-      setPill($("svcLlbot"), ll.ok ? "ok" : "bad", `● LLBot：${ll.ok ? "在线" : "未连接"}`);
-      setPill($("svcMagpie"), mp.ok ? "ok" : "bad", `● magpie：${mp.ok ? "在线" : "未连接"}`);
       const h = s.health || {};
+      if (h.qq_online === false) {
+        setPill($("svcLlbot"), "bad", "● LLBot：QQ 已掉线");
+      } else if (!ll.ok || h.onebot_connected === false) {
+        setPill($("svcLlbot"), "bad", "● LLBot：未连接");
+      } else {
+        setPill($("svcLlbot"), "ok", "● LLBot：在线");
+      }
+      setPill($("svcMagpie"), mp.ok ? "ok" : "bad", `● magpie：${mp.ok ? "在线" : "未连接"}`);
       setPill($("hlLlm"), h.llm_ok !== false ? "ok" : "bad", h.llm_ok !== false ? "● 模型：正常" : `● 模型：连错 ${h.llm_consecutive_failures || 0} 次`);
       const sleepTxt = h.last_sleep_status || "尚未运行";
       setPill($("hlSleep"), sleepTxt.includes("失败") ? "bad" : "neutral", `● 睡眠：${sleepTxt}`);

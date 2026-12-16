@@ -13,6 +13,11 @@ from whale2.runtime.guards import calc_typing_delay_seconds, split_natural_segme
 from whale2.tools.stickers import StickerPicker
 
 
+def _is_qq_offline_error(exc: Exception) -> bool:
+    low = str(exc).lower()
+    return "not logged in" in low or "retcode=1200" in low
+
+
 @dataclass(frozen=True)
 class DeliveryReceipt:
     """一次群消息外发的结构化回执（供 shadow_log 与 stats 精准统计）。"""
@@ -154,6 +159,8 @@ class DeliveryPipeline:
                 sent_voice = voice_path.name
                 print(f"[media] 已发送语音条：{sent_voice}", flush=True)
             except Exception as exc:
+                if _is_qq_offline_error(exc):
+                    self.ctx.health.record_qq_online_status(online=False, detail=str(exc))
                 print(f"[media] 语音条发送失败，已自动降级为文字: {exc!r}", flush=True)
                 voice_path = None
 
@@ -162,11 +169,16 @@ class DeliveryPipeline:
             for idx, seg in enumerate(segments):
                 if idx > 0:
                     await asyncio.sleep(1.1)
-                await self.channel.send_group_message(
-                    self.ctx.group_id,
-                    seg,
-                    reply_to=result.reply_to_msg_id if idx == 0 else None,
-                )
+                try:
+                    await self.channel.send_group_message(
+                        self.ctx.group_id,
+                        seg,
+                        reply_to=result.reply_to_msg_id if idx == 0 else None,
+                    )
+                except Exception as exc:
+                    if _is_qq_offline_error(exc):
+                        self.ctx.health.record_qq_online_status(online=False, detail=str(exc))
+                    raise
             # 表情包只在命中标签且不在冷却期时补一张，失败打日志但不阻断主链路
             if self.sticker_picker is not None:
                 sticker = self.sticker_picker.pick(reply)
@@ -176,8 +188,12 @@ class DeliveryPipeline:
                         sent_sticker = sticker.name
                         print(f"[media] 已发送表情包：{sent_sticker}", flush=True)
                     except Exception as exc:
+                        if _is_qq_offline_error(exc):
+                            self.ctx.health.record_qq_online_status(online=False, detail=str(exc))
                         print(f"[media] 表情包发送失败 ({sticker.name}): {exc!r}", flush=True)
 
+        self.ctx.health.record_onebot_connected()
+        self.ctx.health.record_qq_online_status(online=True)
         self.ctx.rate_fuse.record_sent(is_proactive=is_proactive)
         self.ctx.roll_sent_day()
         self.ctx.sent_count_today += 1

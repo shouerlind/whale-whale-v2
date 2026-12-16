@@ -320,9 +320,7 @@ class WhaleRuntime:
 
         self._bg_tasks = [
             asyncio.create_task(_consume()),
-            asyncio.create_task(self.scheduler.sleep_loop()),
-            asyncio.create_task(self.scheduler.proactive_cold_loop()),
-            asyncio.create_task(self.scheduler.checkin_loop()),
+            *self.scheduler.spawn_tasks(),
         ]
         if self.web_console is not None:
             self.web_console.start_safe()

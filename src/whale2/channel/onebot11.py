@@ -266,6 +266,10 @@ class OneBot11Client:
         self._pending_calls: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._echo_seq = 0
 
+    @property
+    def is_connected(self) -> bool:
+        return self._ws is not None
+
     def _fail_pending_calls(self, reason: str) -> None:
         for fut in list(self._pending_calls.values()):
             if not fut.done():
@@ -417,6 +421,36 @@ class OneBot11Client:
             return None
         return " / ".join(parts)[:160]
 
+    @staticmethod
+    def _assert_send_ok(resp: dict[str, Any] | None, *, kind: str) -> str:
+        if resp is None:
+            raise RuntimeError(f"{kind}发送等待协议端回包超时")
+        retcode = resp.get("retcode")
+        status = str(resp.get("status") or "").lower()
+        if status == "failed" or (retcode is not None and retcode != 0):
+            wording = resp.get("wording") or resp.get("msg") or resp
+            raise RuntimeError(f"协议端拒绝{kind}发送(retcode={retcode}): {wording}")
+        return str(resp.get("echo") or "ok")
+
+    async def get_online_status(self, *, timeout: float = 4.0) -> tuple[bool | None, str | None]:
+        """主动探测 OneBot 11 get_status，识别「端口通但 QQ 已掉线(online=false)」的假绿灯。"""
+        if self._ws is None:
+            return None, "OneBot 11 WebSocket 未连接"
+        resp = await self.call_action("get_status", {}, timeout=timeout)
+        if resp is None:
+            return None, "OneBot get_status 等待回包超时"
+        data = resp.get("data")
+        if isinstance(data, dict) and "online" in data:
+            if bool(data.get("online")):
+                return True, None
+            return False, "QQ 已离线（OneBot get_status online=false）"
+        retcode = resp.get("retcode")
+        status = str(resp.get("status") or "").lower()
+        if status == "failed" or (retcode is not None and retcode != 0):
+            wording = resp.get("wording") or resp.get("msg") or resp
+            return False, f"OneBot 状态异常(retcode={retcode}): {wording}"
+        return True, None
+
     async def send_group_message(
         self,
         group_id: str,
@@ -431,18 +465,12 @@ class OneBot11Client:
             segments.append({"type": "reply", "data": {"id": str(reply_to)}})
         segments.append({"type": "text", "data": {"text": text}})
 
-        echo = f"whale2_{int(time.time() * 1000)}"
-        action = {
-            "action": "send_group_msg",
-            "params": {
-                "group_id": int(group_id) if group_id.isdigit() else group_id,
-                "message": segments,
-            },
-            "echo": echo,
+        params = {
+            "group_id": int(group_id) if group_id.isdigit() else group_id,
+            "message": segments,
         }
-        async with self._send_lock:
-            await self._ws.send(json.dumps(action, ensure_ascii=False))
-        return echo
+        resp = await self.call_action("send_group_msg", params, timeout=8.0)
+        return self._assert_send_ok(resp, kind="文字")
 
     async def send_group_image(
         self,
@@ -456,23 +484,17 @@ class OneBot11Client:
         if image_path.is_file():
             b64 = base64.b64encode(image_path.read_bytes()).decode("ascii")
             file_ref = f"base64://{b64}"
-        echo = f"whale2_image_{int(time.time() * 1000)}"
-        action = {
-            "action": "send_group_msg",
-            "params": {
-                "group_id": int(group_id) if group_id.isdigit() else group_id,
-                "message": [
-                    {
-                        "type": "image",
-                        "data": {"file": file_ref},
-                    }
-                ],
-            },
-            "echo": echo,
+        params = {
+            "group_id": int(group_id) if group_id.isdigit() else group_id,
+            "message": [
+                {
+                    "type": "image",
+                    "data": {"file": file_ref},
+                }
+            ],
         }
-        async with self._send_lock:
-            await self._ws.send(json.dumps(action, ensure_ascii=False))
-        return echo
+        resp = await self.call_action("send_group_msg", params, timeout=8.0)
+        return self._assert_send_ok(resp, kind="图片")
 
     async def send_private_message(self, user_id: str, text: str) -> str | None:
         if self._ws is None:
@@ -508,11 +530,4 @@ class OneBot11Client:
             "message": [{"type": "record", "data": {"file": file_ref}}],
         }
         resp = await self.call_action("send_group_msg", params, timeout=8.0)
-        if resp is None:
-            raise RuntimeError("语音发送等待协议端回包超时")
-        retcode = resp.get("retcode")
-        status = str(resp.get("status") or "").lower()
-        if status == "failed" or (retcode is not None and retcode != 0):
-            wording = resp.get("wording") or resp.get("msg") or resp
-            raise RuntimeError(f"协议端拒绝语音发送(retcode={retcode}): {wording}")
-        return str(resp.get("echo") or "ok")
+        return self._assert_send_ok(resp, kind="语音")

@@ -75,6 +75,7 @@ class OwnerCommandRouter:
         habits_line = f"相处习惯：{snap.memory['habits_count']} 条"
         if pending_habits:
             habits_line += f"（待审 {pending_habits} 条）"
+        qq_state = " / QQ已掉线" if snap.health.get("qq_online") is False else ""
         return "\n".join(
             [
                 f"模式：{mode}",
@@ -83,7 +84,7 @@ class OwnerCommandRouter:
                 f"记忆台黑话：{snap.memory['jargon_count']} 条",
                 f"群友卡：{snap.memory['people_count']} 张",
                 habits_line,
-                f"健康：模型{llm_state} / 睡眠：{sleep_state} / 签到：{checkin_state}",
+                f"健康：模型{llm_state}{qq_state} / 睡眠：{sleep_state} / 签到：{checkin_state}",
             ]
         )
 

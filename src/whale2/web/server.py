@@ -613,9 +613,13 @@ class LocalWebConsole:
         snap = build_status_snapshot(self.ctx).to_dict()
         llbot_host, llbot_port = _parse_host_port(self.ctx.settings.onebot_ws_url, "127.0.0.1", 3001)
         magpie_host, magpie_port = _parse_host_port(self.ctx.settings.llm_base_url, "127.0.0.1", 3425)
+        llbot_port_ok = bool(self._service_probe(llbot_host, llbot_port))
+        qq_online = snap.get("health", {}).get("qq_online")
         snap["services"] = {
             "llbot": {
-                "ok": bool(self._service_probe(llbot_host, llbot_port)),
+                "ok": llbot_port_ok and (qq_online is not False),
+                "port_ok": llbot_port_ok,
+                "qq_online": qq_online,
                 "target": f"{llbot_host}:{llbot_port}",
             },
             "magpie": {

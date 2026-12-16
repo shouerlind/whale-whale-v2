@@ -35,6 +35,10 @@ class HealthMonitor:
         self.onebot_connected: bool = True
         self.onebot_disconnected_since: float | None = None
         self.last_onebot_error: str | None = None
+        self.qq_online: bool | None = None
+        self.qq_offline_since: float | None = None
+        self.last_qq_status_check_at: float | None = None
+        self.last_qq_status_error: str | None = None
 
         self.last_sleep_ok: bool | None = None
         self.last_sleep_status: str = "尚未运行"
@@ -94,6 +98,35 @@ class HealthMonitor:
             f"最近错误：{self.last_onebot_error}。"
         )
 
+    def record_qq_online_status(
+        self,
+        *,
+        online: bool,
+        detail: str | None = None,
+    ) -> str | None:
+        now = self._clock()
+        self.last_qq_status_check_at = now
+        if online:
+            self.qq_online = True
+            self.qq_offline_since = None
+            self.last_qq_status_error = None
+            return None
+        self.qq_online = False
+        self.last_qq_status_error = (detail or "QQ 已离线（online=false）")[:200]
+        if self.qq_offline_since is None:
+            self.qq_offline_since = now
+            return None
+        duration = now - self.qq_offline_since
+        if duration < self.onebot_disconnect_alert_seconds:
+            return None
+        if not self._should_emit("qq_offline", now):
+            return None
+        mins = max(1, int(duration // 60))
+        return (
+            f"⚠️ 鲸鲸告警：LLBot 端口虽在线，但 QQ 登录态已离线约 {mins} 分钟，"
+            f"原因：{self.last_qq_status_error}。请检查 LLBot 登录状态。"
+        )
+
     def record_sleep_result(self, *, ok: bool, detail: str) -> str | None:
         now = self._clock()
         self.last_sleep_ok = ok
@@ -136,6 +169,10 @@ class HealthMonitor:
             "onebot_connected": self.onebot_connected,
             "onebot_disconnected_since": _fmt_ts(self.onebot_disconnected_since),
             "last_onebot_error": self.last_onebot_error,
+            "qq_online": self.qq_online,
+            "qq_offline_since": _fmt_ts(self.qq_offline_since),
+            "last_qq_status_check_at": _fmt_ts(self.last_qq_status_check_at),
+            "last_qq_status_error": self.last_qq_status_error,
             "last_sleep_ok": self.last_sleep_ok,
             "last_sleep_status": self.last_sleep_status,
             "last_sleep_at": _fmt_ts(self.last_sleep_at),
