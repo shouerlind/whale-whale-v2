@@ -460,7 +460,7 @@ class LocalWebConsole:
                 {
                     "path": name,
                     "display_name": _CORE_MEMORY_LABELS.get(name, name),
-                    "subtitle": "SOUL.md（继承主群）" if inherited else name,
+                    "subtitle": "SOUL.md（共用人设）" if inherited else name,
                     "group": "core",
                     "exists": exists or inherited,
                     "inherited": inherited,

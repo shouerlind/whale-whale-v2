@@ -1632,23 +1632,19 @@
           <div class="card">
             <div class="card-title"><span>💬 QQ 群与身份配置</span><span>私聊发「？」弹遥控菜单</span></div>
             <div class="field-grid">
-              <div class="field">
-                <label for="cfg_group_id">主目标 QQ 群号</label>
-                <input class="input" id="cfg_group_id" type="text" placeholder="例如：100000001" />
+              <div class="field full">
+                <label for="cfg_group_ids">托管 QQ 群号（可填多个，逗号分隔，所有群平等在线且记忆隔离）</label>
+                <input class="input" id="cfg_group_ids" type="text" placeholder="例如：100000001, 100000002（多群同时陪聊，互不串台）" />
               </div>
               <div class="field">
                 <label for="cfg_self_id">登录 QQ 号</label>
                 <input class="input" id="cfg_self_id" type="text" placeholder="例如：10001" />
               </div>
-              <div class="field full">
-                <label for="cfg_extra_group_ids">副群 QQ 群号（逗号分隔，每群记忆物理隔离）</label>
-                <input class="input" id="cfg_extra_group_ids" type="text" placeholder="例如：100000002（留空仅单群；保存并重启后生效）" />
-              </div>
               <div class="field">
                 <label for="cfg_self_name">机器人名字</label>
                 <input class="input" id="cfg_self_name" type="text" placeholder="鲸鲸" />
               </div>
-              <div class="field">
+              <div class="field full">
                 <label for="cfg_owner_ids">主人 QQ（逗号分隔）</label>
                 <input class="input" id="cfg_owner_ids" type="text" placeholder="例如：10002" />
               </div>
@@ -1864,8 +1860,8 @@
         selectedGroup = (activeGroup && clean.includes(activeGroup)) ? activeGroup : clean[0];
       }
       if (changed || sel.options.length !== clean.length) {
-        sel.innerHTML = clean.map((gid, idx) =>
-          `<option value="${esc(gid)}">群 ${esc(gid)}${idx === 0 ? "（主群）" : "（副群）"}</option>`
+        sel.innerHTML = clean.map((gid) =>
+          `<option value="${esc(gid)}">群 ${esc(gid)}</option>`
         ).join("");
       }
       sel.value = selectedGroup;
@@ -2533,7 +2529,7 @@
         const grpPrefix = availableGroups.length > 1 && selectedGroup ? `[群 ${selectedGroup}] ` : "";
         $("editorTitle").textContent = `${grpPrefix}${label}workspace/${data.path}`;
         $("editorMeta").textContent = data.inherited
-          ? `继承主群人设（${data.content.length} 字符，保存后即为本群独立覆盖）`
+          ? `当前共用全局人设（${data.content.length} 字符，保存后即转为本群独立人设）`
           : (data.exists ? `${data.content.length} 字符` : "新建文件");
         $("memoryEditor").value = data.content || "";
         $("saveMemoryBtn").disabled = false;
@@ -2764,7 +2760,7 @@
     // ---- Tab 6: 基础设置与外观上传 ----
     const SETTING_TEXT_IDS = [
       "llm_base_url", "fast_model", "sleep_model", "vision_model",
-      "group_id", "extra_group_ids", "self_id", "self_name", "owner_ids",
+      "group_ids", "self_id", "self_name", "owner_ids",
       "bot_nicknames", "bot_user_ids", "silent_bot_nicknames", "silent_bot_user_ids",
       "onebot_ws_url", "llbot_exe_path", "llbot_webui_url", "magpie_exe_path",
       "min_gap_seconds", "max_replies_per_hour", "proactive_silence_minutes",

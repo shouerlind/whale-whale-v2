@@ -151,6 +151,7 @@ def read_safe_settings(env_path: Path, workspace_dir: Path, *, fallback: Setting
     values: dict[str, Any] = {}
     for field_name, _env_key, _kind in _PUBLIC_FIELDS:
         values[field_name] = getattr(cur, field_name)
+    values["group_ids"] = ", ".join(cur.all_group_ids)
     secrets_configured = {
         f"has_{field_name}": bool(str(getattr(cur, field_name) or "").strip())
         for field_name, _env_key in _SECRET_FIELDS
@@ -173,10 +174,33 @@ def save_settings_payload(
     updates: dict[str, str] = {}
     changes: dict[str, Any] = {}
 
+    effective_payload = dict(payload)
+    if "group_ids" in effective_payload:
+        raw_list = str(effective_payload.pop("group_ids") or "")
+        if "\n" in raw_list or "\r" in raw_list:
+            raise ValueError("托管群号列表不允许包含换行符")
+        ordered: list[str] = []
+        seen_ids: set[str] = set()
+        for seg in re.split(r"[,，\s]+", raw_list):
+            gid = seg.strip()
+            if gid and gid not in seen_ids:
+                seen_ids.add(gid)
+                ordered.append(gid)
+        existing_root = live_settings.group_id.strip()
+        if existing_root and existing_root in ordered:
+            # 保持已有根群存储路径稳定，避免用户调整顺序时旧记忆找不到
+            effective_payload["group_id"] = existing_root
+            effective_payload["extra_group_ids"] = ",".join(
+                g for g in ordered if g != existing_root
+            )
+        else:
+            effective_payload["group_id"] = ordered[0] if ordered else ""
+            effective_payload["extra_group_ids"] = ",".join(ordered[1:]) if len(ordered) > 1 else ""
+
     for field_name, env_key, kind in _PUBLIC_FIELDS:
-        if field_name not in payload:
+        if field_name not in effective_payload:
             continue
-        parsed, env_str = _format_env_value(payload[field_name], kind)
+        parsed, env_str = _format_env_value(effective_payload[field_name], kind)
         updates[env_key] = env_str
         changes[field_name] = parsed
 

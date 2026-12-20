@@ -15,6 +15,7 @@ import websockets
 
 from whale2.channel.onebot11 import IncomingMessage, OneBot11Client
 from whale2.config import Settings
+from whale2.desktop.settings_store import read_safe_settings, save_settings_payload
 from whale2.llm import LLMResponse
 from whale2.memory.store import L0Store
 from whale2.memory.workspace import MemoryWorkspace
@@ -344,10 +345,115 @@ async def test_multigroup_runtime_strict_isolation_and_private_routing(
         assert any("B群暗号" in t for t in msgs_b)
         assert not any("A群暗号" in t for t in msgs_b)
 
-        # 发送通道精准落到各自群号，私聊路由给主群并返回状态
+        # 发送通道精准落到各自群号，私聊状态汇总展示全部平等群
         assert any(gid == "100001" and "A群收到啦" in txt for gid, txt, _ in channel.sent_group)
         assert any(gid == "100002" and "B群收到啦" in txt for gid, txt, _ in channel.sent_group)
-        assert any(uid == "8888" and "模式：" in txt for uid, txt in channel.sent_private)
+        assert any(
+            uid == "8888" and "100001" in txt and "100002" in txt
+            for uid, txt in channel.sent_private
+        )
+
+        # 私聊闭麦/开麦默认对所有群生效，加群号可单独控制
+        await multi.handle_incoming(
+            IncomingMessage(
+                msg_id="m4",
+                group_id="",
+                user_id="8888",
+                nickname="主人",
+                text="闭麦",
+                ts_ms=now_ms + 300,
+                is_private=True,
+            )
+        )
+        assert rt_a.ctx.muted is True
+        assert rt_b.ctx.muted is True
+
+        await multi.handle_incoming(
+            IncomingMessage(
+                msg_id="m5",
+                group_id="",
+                user_id="8888",
+                nickname="主人",
+                text="开麦 100002",
+                ts_ms=now_ms + 400,
+                is_private=True,
+            )
+        )
+        assert rt_a.ctx.muted is True
+        assert rt_b.ctx.muted is False
+
+        await multi.handle_incoming(
+            IncomingMessage(
+                msg_id="m6",
+                group_id="",
+                user_id="8888",
+                nickname="主人",
+                text="开麦",
+                ts_ms=now_ms + 500,
+                is_private=True,
+            )
+        )
+        assert rt_a.ctx.muted is False
+        assert rt_b.ctx.muted is False
+
+        # 私聊切影子/正式同步全部群
+        await multi.handle_incoming(
+            IncomingMessage(
+                msg_id="m7",
+                group_id="",
+                user_id="8888",
+                nickname="主人",
+                text="影子",
+                ts_ms=now_ms + 600,
+                is_private=True,
+            )
+        )
+        assert rt_a.ctx.settings.shadow_mode is True
+        assert rt_b.ctx.settings.shadow_mode is True
+
+        await multi.handle_incoming(
+            IncomingMessage(
+                msg_id="m8",
+                group_id="",
+                user_id="8888",
+                nickname="主人",
+                text="正式",
+                ts_ms=now_ms + 700,
+                is_private=True,
+            )
+        )
+        assert rt_a.ctx.settings.shadow_mode is False
+        assert rt_b.ctx.settings.shadow_mode is False
+
+        # 记习惯支持单群指定或全群同步
+        await multi.handle_incoming(
+            IncomingMessage(
+                msg_id="m9",
+                group_id="",
+                user_id="8888",
+                nickname="主人",
+                text="记习惯 100002 仅二群专属习惯",
+                ts_ms=now_ms + 800,
+                is_private=True,
+            )
+        )
+        assert rt_a.ctx.workspace is not None and rt_b.ctx.workspace is not None
+        assert "仅二群专属习惯" in rt_b.ctx.workspace.load_habits()
+        assert "仅二群专属习惯" not in rt_a.ctx.workspace.load_habits()
+
+        await multi.handle_incoming(
+            IncomingMessage(
+                msg_id="m10",
+                group_id="",
+                user_id="8888",
+                nickname="主人",
+                text="记习惯 全群通用习惯",
+                ts_ms=now_ms + 900,
+                is_private=True,
+            )
+        )
+        assert "全群通用习惯" in rt_a.ctx.workspace.load_habits()
+        assert "全群通用习惯" in rt_b.ctx.workspace.load_habits()
     finally:
         await multi.aclose()
         await multi.aclose()  # 幂等关闭校验
@@ -396,7 +502,7 @@ def test_web_console_multigroup_switching(tmp_path: Path) -> None:
         files_sub = _http_json(f"{base}/api/memory/files?group=100002")["items"]
         soul_entry = next(it for it in files_sub if it["path"] == "SOUL.md")
         assert soul_entry["inherited"] is True
-        assert "继承主群" in soul_entry["subtitle"]
+        assert "共用人设" in soul_entry["subtitle"]
 
         soul_read = _http_json(f"{base}/api/memory/file?path=SOUL.md&group=100002")
         assert soul_read["inherited"] is True
@@ -429,3 +535,18 @@ def test_web_console_multigroup_switching(tmp_path: Path) -> None:
         console.stop()
         l0_main.close()
         l0_sub.close()
+
+
+def test_settings_store_unified_group_ids_preserves_root_path(tmp_path: Path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text("WHALE2_GROUP_ID=100001\n", encoding="utf-8")
+    live = Settings(_env_file=env_file, workspace_dir=tmp_path / "workspace")
+
+    # 即使在单框里把新群写在前面，也自动保留原根群路径不搬家
+    save_settings_payload(env_file, live, {"group_ids": "100002，100001, 100003"})
+    assert live.group_id == "100001"
+    assert live.extra_group_id_list == ["100002", "100003"]
+    assert live.all_group_ids == ["100001", "100002", "100003"]
+
+    safe = read_safe_settings(env_file, tmp_path / "workspace", fallback=live)
+    assert safe["values"]["group_ids"] == "100001, 100002, 100003"
