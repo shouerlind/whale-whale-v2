@@ -975,6 +975,68 @@
       grid-template-columns: repeat(2, minmax(0, 1fr));
       gap: 14px;
     }
+    .qq-login-inline {
+      display: none;
+      margin-top: 12px;
+      padding: 14px;
+      border-radius: 14px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface-solid);
+      gap: 16px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    .qq-login-inline.visible { display: flex; }
+    .qr-box {
+      width: 172px;
+      height: 172px;
+      flex: 0 0 172px;
+      border-radius: 14px;
+      background: #ffffff;
+      border: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      padding: 8px;
+      color: #475569;
+      font-size: 12px;
+      text-align: center;
+    }
+    .qr-box img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      image-rendering: pixelated;
+    }
+    .qq-login-meta {
+      flex: 1;
+      min-width: 220px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .quick-login-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .qq-modal-body {
+      display: flex;
+      gap: 18px;
+      align-items: flex-start;
+      flex-wrap: wrap;
+      margin: 12px 0;
+    }
+    .qq-account-badge {
+      padding: 12px 14px;
+      border-radius: 12px;
+      background: var(--accent-soft);
+      border: 1px solid var(--border-strong);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
     .field-grid {
       display: grid;
       grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1199,11 +1261,11 @@
         </div>
         <div class="engine-rows">
           <div class="engine-row">
-            <span>magpie 代理</span>
+            <span id="modelServiceLabel">模型接口</span>
             <span class="engine-status"><i class="led" id="ledMagpie"></i><span id="txtMagpie">-</span></span>
           </div>
           <div class="engine-row">
-            <span>LLBot 协议</span>
+            <span id="qqServiceLabel">无头 QQ</span>
             <span class="engine-status"><i class="led" id="ledLlbot"></i><span id="txtLlbot">-</span></span>
           </div>
           <div class="engine-row">
@@ -1217,9 +1279,9 @@
         </div>
         <div class="dock-links">
           <button class="mini-btn" id="dockModeBtn" type="button" title="切换影子/正式发言模式">🎭 切换模式</button>
-          <button class="mini-btn" id="dockLlbotBtn" type="button" title="打开 LLBot 登录/管理页">📱 LLBot</button>
+          <button class="mini-btn" id="dockLlbotBtn" type="button" title="在鲸鲸内查看 QQ 账号状态或扫码登录">📱 QQ 登录</button>
           <button class="mini-btn" id="dockFolderBtn" type="button" title="打开记忆目录 workspace/">📁 记忆目录</button>
-          <button class="mini-btn danger-soft" id="dockExitBtn" type="button" title="彻底退出鲸鲸（保留 magpie 与 LLBot）">⏻ 退出鲸鲸</button>
+          <button class="mini-btn danger-soft" id="dockExitBtn" type="button" title="彻底退出鲸鲸（自动关闭托管的无头 QQ 内核）">⏻ 退出鲸鲸</button>
         </div>
       </section>
     </aside>
@@ -1251,11 +1313,23 @@
             <span id="bootstrapMsg">正在自动唤醒依赖引擎与鲸鲸…</span>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            <button class="btn primary" id="bannerLlbotBtn" type="button" style="display:none;">📱 打开 LLBot 扫码登录</button>
+            <button class="btn primary" id="bannerLlbotBtn" type="button" style="display:none;">📱 扫码 / 账号状态</button>
             <button class="btn" id="bannerRetryBtn" type="button" style="display:none;">↻ 重新联启</button>
           </div>
         </div>
         <div class="bootstrap-steps" id="bootstrapSteps"></div>
+        <div class="qq-login-inline" id="inlineQqLogin">
+          <div class="qr-box" id="inlineQrBox">正在加载二维码…</div>
+          <div class="qq-login-meta">
+            <div style="font-weight:700;font-size:14px;" id="inlineQqTitle">📱 请在鲸鲸内完成 QQ 登录（无需打开官方 QQ）</div>
+            <div class="metric-sub" id="inlineQqHint">手机 QQ 扫描左侧二维码，或点击下方已保存账号一键登录；上线后鲸鲸自动进入群聊。</div>
+            <div class="quick-login-list" id="inlineQuickList"></div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button class="btn" id="inlineRefreshQrBtn" type="button">🔄 刷新二维码</button>
+              <button class="btn" id="inlineOpenModalBtn" type="button">🔍 账号详情</button>
+            </div>
+          </div>
+        </div>
       </section>
 
       <!-- Tab 1: 总览控制台 -->
@@ -1274,8 +1348,8 @@
           <div class="hero-right">
             <section class="health-strip" aria-label="系统健康红绿灯">
               <span class="h-label">系统脉搏</span>
-              <span class="pill neutral" id="svcLlbot">● LLBot：-</span>
-              <span class="pill neutral" id="svcMagpie">● magpie：-</span>
+              <span class="pill neutral clickable" id="svcLlbot" title="点击查看 QQ 登录与账号状态">● QQ：-</span>
+              <span class="pill neutral" id="svcMagpie">● 模型接口：-</span>
               <span class="pill neutral" id="hlLlm">● 模型：-</span>
               <span class="pill neutral" id="hlSleep">● 睡眠整理：-</span>
               <span class="pill neutral" id="hlCheckin">● 每日签到：-</span>
@@ -1562,7 +1636,7 @@
                 <input class="input" id="cfg_group_id" type="text" placeholder="例如：100000001" />
               </div>
               <div class="field">
-                <label for="cfg_self_id">机器人 QQ 号</label>
+                <label for="cfg_self_id">登录 QQ 号</label>
                 <input class="input" id="cfg_self_id" type="text" placeholder="例如：10001" />
               </div>
               <div class="field">
@@ -1593,7 +1667,7 @@
           </div>
 
           <div class="card">
-            <div class="card-title"><span>🚀 OneBot 协议与本地托管引擎（可选）</span><span>直连 API 时代理路径可留空</span></div>
+            <div class="card-title"><span>🔌 无头 QQ 内核与本地代理</span><span>静默后台运行 · 不开官方 QQ 窗口</span></div>
             <div class="field-grid">
               <div class="field">
                 <label for="cfg_onebot_ws_url">OneBot 11 正向 WS 地址</label>
@@ -1607,11 +1681,11 @@
                 <input class="input" id="cfg_onebot_access_token" type="password" autocomplete="new-password" placeholder="留空保持不变" />
               </div>
               <div class="field full">
-                <label for="cfg_llbot_exe_path">LLBot 可执行文件路径（可选，填了可点开自动拉起）</label>
-                <input class="input" id="cfg_llbot_exe_path" type="text" placeholder="例如：C:\Apps\LLBot\LuckyLillia.exe（留空则不自动拉起）" />
+                <label for="cfg_llbot_exe_path">无头 QQ 内核路径（LuckyLillia.exe 或 bin/llbot/llbot.js）</label>
+                <input class="input" id="cfg_llbot_exe_path" type="text" placeholder="例如：C:\Apps\LLBot\LuckyLillia.exe（填好后鲸鲸自动静默拉起无头内核，不弹窗口）" />
               </div>
               <div class="field">
-                <label for="cfg_llbot_webui_url">LLBot 管理页地址</label>
+                <label for="cfg_llbot_webui_url">内核本机登录桥接地址</label>
                 <input class="input" id="cfg_llbot_webui_url" type="text" placeholder="http://127.0.0.1:3081" />
               </div>
               <div class="field">
@@ -1622,7 +1696,7 @@
           </div>
 
           <div class="card">
-            <div class="card-title"><span>🎚️ 发言节律、能力与可选语音条</span><span>默认影子旁听防误发</span></div>
+            <div class="card-title"><span>🎚️ 发言节律与能力</span><span>默认影子旁听防误发</span></div>
             <div class="field-grid">
               <div class="field">
                 <label for="cfg_min_gap_seconds">主动插话最小间隔（秒）</label>
@@ -1668,7 +1742,7 @@
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
             <button class="btn" id="reloadSettingsBtn" type="button">↻ 重新读取</button>
             <button class="btn" id="saveSettingsBtn" type="button">💾 仅保存设置</button>
-            <button class="btn primary" id="saveRestartSettingsBtn" type="button">🚀 保存并重启生效</button>
+            <button class="btn primary" id="saveRestartSettingsBtn" type="button">保存并启动</button>
           </div>
         </div>
       </section>
@@ -1707,6 +1781,33 @@
     </div>
   </div>
 
+  <!-- 内置 QQ 登录 / 扫码与账号状态弹窗 -->
+  <div class="modal-mask" id="qqLoginModal">
+    <div class="modal" role="dialog" aria-modal="true" aria-label="QQ 登录与账号状态" style="max-width:560px;">
+      <h3>📱 QQ 登录与账号状态（鲸鲸内置 · 无需官方 QQ）</h3>
+      <div class="metric-sub" id="qqModalSummary">正在读取后台无头 QQ 内核状态…</div>
+      <div class="qq-modal-body">
+        <div class="qr-box" id="qqModalQrBox" style="display:none;">正在加载二维码…</div>
+        <div class="qq-login-meta">
+          <div class="qq-account-badge" id="qqModalAccountBox" style="display:none;">
+            <strong id="qqModalAccountName">-</strong>
+            <span class="metric-sub" id="qqModalAccountDetail">-</span>
+          </div>
+          <div class="metric-sub" id="qqModalAuthWarn" style="display:none;color:var(--bad);"></div>
+          <div class="quick-login-list" id="qqModalQuickList"></div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="btn" id="qqModalRefreshBtn" type="button">🔄 刷新状态 / 二维码</button>
+            <button class="btn danger" id="qqModalLogoutBtn" type="button" style="display:none;">退出当前账号</button>
+          </div>
+        </div>
+      </div>
+      <div class="modal-actions" style="justify-content:space-between;">
+        <button class="btn" id="qqModalRawWebuiBtn" type="button" title="仅在需要配置内核插件时打开">🔧 打开高级 WebUI</button>
+        <button class="btn primary" id="qqModalCloseBtn" type="button">关闭</button>
+      </div>
+    </div>
+  </div>
+
   <div class="toast" id="toast"></div>
 
   <script>
@@ -1721,10 +1822,13 @@
     };
 
     let currentTab = "overview";
+    let pendingQqModal = location.hash === "#qq-login";
     let desktopMode = false;
     let hasCustomMascot = true;
     let pendingUploadKind = "";
     let currentAppState = null;
+    let currentQqLogin = null;
+    let lastQqPollAt = 0;
     let currentDecisions = [];
     let allMemoryItems = [];
     let currentMemoryPath = "";
@@ -1845,6 +1949,11 @@
       }
       desktopMode = true;
       currentAppState = app;
+      if (pendingQqModal) {
+        pendingQqModal = false;
+        history.replaceState(null, "", location.pathname);
+        openQqLoginModal();
+      }
       $("engineDock").classList.add("visible");
       $("navSettingsBtn").style.display = "flex";
       $("navSetupBadge").style.display = app.needs_setup ? "inline-block" : "none";
@@ -1852,11 +1961,17 @@
       const mpOk = Boolean(app.services && app.services.magpie && app.services.magpie.ok);
       const llOk = Boolean(app.services && app.services.llbot && app.services.llbot.ok);
       const wRun = Boolean(app.whale_running);
+      const headlessTag = Boolean(app.llbot_headless_managed || app.llbot_headless_available);
+      $("refreshShortcutsBtn").style.display = app.standalone ? "none" : "";
+      $("saveRestartSettingsBtn").textContent = wRun ? "保存并重启生效" : "保存并启动";
+      const directModel = app.services?.magpie?.local === false;
+      $("modelServiceLabel").textContent = directModel ? "模型 API" : "本地代理";
+      $("qqServiceLabel").textContent = headlessTag ? "无头 QQ" : "QQ 通道";
 
       $("ledMagpie").className = "led " + (mpOk ? "ok" : (app.bootstrapping ? "warn" : "bad"));
-      $("txtMagpie").textContent = mpOk ? "在线" : (app.bootstrapping ? "拉起中" : "未启动");
+      $("txtMagpie").textContent = directModel ? "直连" : (mpOk ? "在线" : (app.bootstrapping ? "拉起中" : "未启动"));
       $("ledLlbot").className = "led " + (llOk ? "ok" : (app.needs_llbot_login || app.bootstrapping ? "warn" : "bad"));
-      $("txtLlbot").textContent = llOk ? "已连接" : (app.needs_llbot_login ? "待扫码" : "未连接");
+      $("txtLlbot").textContent = llOk ? (app.llbot_headless_managed ? "无头在线" : "已连接") : (app.needs_llbot_login ? "待扫码" : "未连接");
       $("ledWhale").className = "led " + (wRun ? "ok" : (app.bootstrapping ? "warn" : "bad"));
       $("txtWhale").textContent = wRun ? "运行中" : (app.bootstrapping ? "唤醒中" : "已停止");
       $("dockPidText").textContent = wRun && app.whale_pid ? `PID ${app.whale_pid}` : (app.phase || "-");
@@ -1864,10 +1979,10 @@
       $("logsLiveDot").style.display = wRun ? "inline-block" : "none";
       $("sidebarSub").textContent = wRun
         ? (app.shadow_mode ? "影子旁听中 · 不发群" : "正式陪聊中 · 在线")
-        : (app.bootstrapping ? "正在自动唤醒…" : "已待机 · 点此一键启动");
+        : (app.needs_llbot_login ? "等待 QQ 扫码登录…" : (app.bootstrapping ? "正在自动唤醒…" : "已待机 · 点此一键启动"));
       $("mascotMood").textContent = wRun
         ? (app.shadow_mode ? "🫧 先偷偷旁听不插嘴啦" : "🐋 正在群里暗中观察…")
-        : (app.bootstrapping ? "🌊 正在努力醒来中…" : "💤 先抱盆歇会儿～");
+        : (app.needs_llbot_login ? "📱 扫个码鲸鲸就能进群啦" : (app.bootstrapping ? "🌊 正在努力醒来中…" : "💤 先抱盆歇会儿～"));
 
       const heroBtn = $("heroToggleBtn");
       if (wRun) {
@@ -1889,9 +2004,9 @@
       const showBanner = Boolean(app.bootstrapping || app.needs_llbot_login || app.phase === "error" || (wRun && (!mpOk || !llOk)));
       $("bootstrapBanner").classList.toggle("visible", showBanner);
       if (showBanner) {
-        $("bootstrapMsg").textContent = app.message || "正在检查前置引擎…";
+        $("bootstrapMsg").textContent = app.message || "正在检查后台内核…";
         $("bootstrapEmoji").textContent = app.needs_llbot_login ? "📱" : (app.phase === "error" ? "⚠️" : "🌊");
-        $("bannerLlbotBtn").style.display = (!llOk) ? "inline-flex" : "none";
+        $("bannerLlbotBtn").style.display = !llOk ? "inline-flex" : "none";
         $("bannerRetryBtn").style.display = (!app.bootstrapping && !wRun) ? "inline-flex" : "none";
         const steps = app.steps || [];
         $("bootstrapSteps").innerHTML = steps.map((st, idx) => {
@@ -1907,7 +2022,143 @@
           `;
         }).join("");
       }
+
+      const showInlineQq = Boolean(app.needs_llbot_login || (!llOk && app.llbot_webui_ok));
+      $("inlineQqLogin").classList.toggle("visible", showInlineQq);
+      if (showInlineQq && (Date.now() - lastQqPollAt) >= 3500) {
+        loadQqLoginPanel(true);
+      } else if ($("qqLoginModal").classList.contains("open") && (Date.now() - lastQqPollAt) >= 3500) {
+        loadQqLoginPanel(true);
+      }
     }
+
+    function renderQuickAccounts(container, accounts) {
+      if (!Array.isArray(accounts) || !accounts.length) {
+        container.innerHTML = "";
+        return;
+      }
+      container.innerHTML = accounts.map(acc => `
+        <button class="btn primary" type="button" data-quick-uin="${esc(acc.uin)}">
+          ⚡ 一键登录 ${esc(acc.nick || acc.uin)} (${esc(acc.uin)})
+        </button>
+      `).join("");
+      container.querySelectorAll("[data-quick-uin]").forEach(btn => {
+        btn.addEventListener("click", () => triggerQuickLogin(btn.dataset.quickUin));
+      });
+    }
+
+    function renderQqLoginPanel(info) {
+      currentQqLogin = info;
+      const qrHtml = info && info.qr_image
+        ? `<img src="${esc(info.qr_image)}" alt="QQ 登录二维码" />`
+        : esc((info && info.message) || "二维码暂未就绪");
+      // 1) 横幅内嵌扫码区
+      $("inlineQrBox").innerHTML = qrHtml;
+      const inlineHint = info && info.auth_token_issue
+        ? `⚠️ ${info.auth_token_issue}`
+        : ((info && info.message) || "用手机 QQ 扫描二维码或点击快捷登录；上线后自动唤醒鲸鲸。");
+      $("inlineQqHint").textContent = inlineHint;
+      renderQuickAccounts($("inlineQuickList"), (info && info.quick_accounts) || []);
+
+      // 2) 完整 QQ 登录/账号状态弹窗
+      const modalQr = $("qqModalQrBox");
+      const accBox = $("qqModalAccountBox");
+      const warnEl = $("qqModalAuthWarn");
+      const logoutBtn = $("qqModalLogoutBtn");
+      if (!info || !info.available) {
+        $("qqModalSummary").textContent = (info && info.message) || "后台无头 QQ 内核暂未就绪";
+        modalQr.style.display = "none";
+        accBox.style.display = "none";
+        logoutBtn.style.display = "none";
+        warnEl.style.display = "none";
+        renderQuickAccounts($("qqModalQuickList"), []);
+        return;
+      }
+      const modeDesc = [info.mode, info.protocol].filter(Boolean).join(" · ") || "OneBot";
+      if (info.online) {
+        $("qqModalSummary").textContent = "QQ 已在线运行，无需打开官方 QQ 窗口。";
+        modalQr.style.display = "none";
+        accBox.style.display = "flex";
+        $("qqModalAccountName").textContent = `${info.nick || "已登录账号"} (${info.uin || "-"})`;
+        $("qqModalAccountDetail").textContent = `协议内核：${modeDesc} · OneBot 通道：${info.onebot_ready ? "已连接" : "握手中"} · ${info.headless_managed ? "由鲸鲸无头静默托管" : "已接入本机实例"}`;
+        logoutBtn.style.display = info.mode === "native" ? "none" : "inline-flex";
+        warnEl.style.display = "none";
+        renderQuickAccounts($("qqModalQuickList"), []);
+      } else {
+        $("qqModalSummary").textContent = `协议内核（${modeDesc}）已就绪，请用手机 QQ 扫码或点击下方快捷登录：`;
+        modalQr.style.display = "flex";
+        modalQr.innerHTML = qrHtml;
+        accBox.style.display = "none";
+        logoutBtn.style.display = "none";
+        if (info.auth_token_issue) {
+          warnEl.textContent = `⚠️ ${info.auth_token_issue}`;
+          warnEl.style.display = "block";
+        } else {
+          warnEl.style.display = "none";
+        }
+        renderQuickAccounts($("qqModalQuickList"), info.quick_accounts || []);
+      }
+    }
+
+    async function loadQqLoginPanel(includeQr = true) {
+      if (!desktopMode) return;
+      lastQqPollAt = Date.now();
+      try {
+        const info = await apiJson(`/api/app/qq-login?qr=${includeQr ? "1" : "0"}`);
+        renderQqLoginPanel(info);
+      } catch (err) {
+        renderQqLoginPanel({ available: false, online: false, message: "获取 QQ 登录状态失败：" + err.message });
+      }
+    }
+
+    async function triggerQuickLogin(uin) {
+      try {
+        const res = await apiJson("/api/app/qq-login/quick", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ uin }),
+        });
+        showToast(res.message || (res.ok ? "已发起一键快捷登录" : "快捷登录未成功"));
+        setTimeout(() => { loadQqLoginPanel(true); loadAppState(); }, 1200);
+      } catch (err) {
+        showToast("快捷登录失败：" + err.message);
+      }
+    }
+
+    async function refreshQqQrAction() {
+      try {
+        const res = await apiJson("/api/app/qq-login/refresh-qr", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        });
+        if (res.ok && res.qr_image) {
+          showToast("已刷新登录二维码");
+          await loadQqLoginPanel(true);
+        } else {
+          showToast(res.message || "二维码暂未就绪");
+        }
+      } catch (err) {
+        showToast("刷新二维码失败：" + err.message);
+      }
+    }
+
+    function openQqLoginModal() {
+      if (!desktopMode) return;
+      $("qqLoginModal").classList.add("open");
+      loadQqLoginPanel(true);
+    }
+
+    function closeQqLoginModal() {
+      $("qqLoginModal").classList.remove("open");
+    }
+
+    window.addEventListener("hashchange", () => {
+      if (location.hash === "#qq-login" && desktopMode) {
+        history.replaceState(null, "", location.pathname);
+        openQqLoginModal();
+      }
+    });
 
     async function doAppAction(endpoint, body = {}, okMsg = "") {
       try {
@@ -1940,20 +2191,39 @@
     $("heroToggleBtn").addEventListener("click", () => {
       if (!currentAppState) return;
       if (currentAppState.whale_running || currentAppState.bootstrapping || currentAppState.needs_llbot_login) {
-        doAppAction("/api/app/stop", {}, "已停止鲸鲸（magpie 与 LLBot 保持运行）");
+        doAppAction("/api/app/stop", {}, "已停止鲸鲸");
       } else {
-        doAppAction("/api/app/start", { launch_deps: true }, "开始自动联启 magpie → LLBot → 鲸鲸…");
+        doAppAction("/api/app/start", { launch_deps: true }, "正在启动鲸鲸…");
       }
     });
     $("heroRestartBtn").addEventListener("click", () => doAppAction("/api/app/restart", {}, "正在重启鲸鲸…"));
     $("dockModeBtn").addEventListener("click", toggleShadowModeAction);
     $("modeBadge").addEventListener("click", toggleShadowModeAction);
-    $("dockLlbotBtn").addEventListener("click", () => doAppAction("/api/app/open-llbot", {}, "已打开 LLBot"));
-    $("bannerLlbotBtn").addEventListener("click", () => doAppAction("/api/app/open-llbot", {}, "已打开 LLBot 登录页，扫码后鲸鲸会自动启动"));
+    $("dockLlbotBtn").addEventListener("click", openQqLoginModal);
+    $("svcLlbot").addEventListener("click", openQqLoginModal);
+    $("bannerLlbotBtn").addEventListener("click", openQqLoginModal);
+    $("inlineOpenModalBtn").addEventListener("click", openQqLoginModal);
+    $("inlineRefreshQrBtn").addEventListener("click", refreshQqQrAction);
+    $("qqModalRefreshBtn").addEventListener("click", () => loadQqLoginPanel(true));
+    $("qqModalCloseBtn").addEventListener("click", closeQqLoginModal);
+    $("qqLoginModal").addEventListener("click", (e) => {
+      if (e.target === $("qqLoginModal")) closeQqLoginModal();
+    });
+    $("qqModalRawWebuiBtn").addEventListener("click", () => doAppAction("/api/app/open-llbot", {}, "已打开内核高级 WebUI"));
+    $("qqModalLogoutBtn").addEventListener("click", async () => {
+      if (!confirm("确定退出当前 QQ 登录并重新扫码吗？")) return;
+      try {
+        const res = await apiJson("/api/app/qq-login/logout", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+        showToast(res.message || "已退出当前 QQ 登录");
+        setTimeout(() => { loadQqLoginPanel(true); loadAppState(); }, 800);
+      } catch (err) {
+        showToast("退出失败：" + err.message);
+      }
+    });
     $("bannerRetryBtn").addEventListener("click", () => doAppAction("/api/app/start", { launch_deps: true }, "正在重新联启…"));
     $("dockFolderBtn").addEventListener("click", () => doAppAction("/api/app/open-folder", {}, "已打开记忆目录 workspace/"));
     $("dockExitBtn").addEventListener("click", async () => {
-      if (!confirm("确定彻底退出鲸鲸一体化应用？\n（仅关闭鲸鲸自己，不会关闭 magpie 和 LLBot）")) return;
+      if (!confirm("确定退出鲸鲸？（由鲸鲸启动的后台无头 QQ 内核也会一并关闭）")) return;
       await doAppAction("/api/app/shutdown", {}, "鲸鲸已退出，可以关闭本窗口");
     });
 
@@ -2028,13 +2298,14 @@
       const ll = svcs.llbot || {}, mp = svcs.magpie || {};
       const h = s.health || {};
       if (h.qq_online === false) {
-        setPill($("svcLlbot"), "bad", "● LLBot：QQ 已掉线");
+        setPill($("svcLlbot"), "bad", "● QQ：已掉线（点此扫码）");
       } else if (!ll.ok || h.onebot_connected === false) {
-        setPill($("svcLlbot"), "bad", "● LLBot：未连接");
+        setPill($("svcLlbot"), "warn", "● QQ：待登录 / 未连接");
       } else {
-        setPill($("svcLlbot"), "ok", "● LLBot：在线");
+        setPill($("svcLlbot"), "ok", "● QQ：在线");
       }
-      setPill($("svcMagpie"), mp.ok ? "ok" : "bad", `● magpie：${mp.ok ? "在线" : "未连接"}`);
+      if (mp.local === false) setPill($("svcMagpie"), "neutral", "● 模型 API 直连");
+      else setPill($("svcMagpie"), mp.ok ? "ok" : "bad", mp.ok ? "● 本地代理在线" : "● 本地代理未连接");
       setPill($("hlLlm"), h.llm_ok !== false ? "ok" : "bad", h.llm_ok !== false ? "● 模型：正常" : `● 模型：连错 ${h.llm_consecutive_failures || 0} 次`);
       const sleepTxt = h.last_sleep_status || "尚未运行";
       setPill($("hlSleep"), sleepTxt.includes("失败") ? "bad" : "neutral", `● 睡眠：${sleepTxt}`);

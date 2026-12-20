@@ -362,7 +362,7 @@ class LocalWebConsole:
         regression_cases_path: Path | None = None,
         app_controller: Any | None = None,
     ) -> None:
-        self.ctx = ctx
+        self._ctx = ctx
         self.enabled = ctx.settings.web_console_enabled if enabled is None else bool(enabled)
         raw_host = ctx.settings.web_console_host if host is None else host
         self.host = validate_loopback_host(raw_host)
@@ -375,6 +375,10 @@ class LocalWebConsole:
         self._server: _ReusableThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self._bound_port: int | None = None
+
+    @property
+    def ctx(self) -> GroupContext:
+        return getattr(self._app_controller, "embedded_context", None) or self._ctx
 
     def _workspace(self) -> MemoryWorkspace:
         if self.ctx.workspace is not None:
@@ -609,10 +613,12 @@ class LocalWebConsole:
             if isinstance(proxied, dict):
                 proxied["console_url"] = self.url
                 return proxied
-            self.ctx.settings.shadow_mode = bool(ctrl.get_shadow_mode())
-        snap = build_status_snapshot(self.ctx).to_dict()
-        llbot_host, llbot_port = _parse_host_port(self.ctx.settings.onebot_ws_url, "127.0.0.1", 3001)
-        magpie_host, magpie_port = _parse_host_port(self.ctx.settings.llm_base_url, "127.0.0.1", 3425)
+            self._ctx.settings.shadow_mode = bool(ctrl.get_shadow_mode())
+        ctx = self.ctx
+        snap = build_status_snapshot(ctx).to_dict()
+        llbot_host, llbot_port = _parse_host_port(ctx.settings.onebot_ws_url, "127.0.0.1", 3001)
+        magpie_host, magpie_port = _parse_host_port(ctx.settings.llm_base_url, "127.0.0.1", 3425)
+        local_llm = magpie_host.lower() in {"localhost", "127.0.0.1", "::1"}
         llbot_port_ok = bool(self._service_probe(llbot_host, llbot_port))
         qq_online = snap.get("health", {}).get("qq_online")
         snap["services"] = {
@@ -623,8 +629,9 @@ class LocalWebConsole:
                 "target": f"{llbot_host}:{llbot_port}",
             },
             "magpie": {
-                "ok": bool(self._service_probe(magpie_host, magpie_port)),
-                "target": f"{magpie_host}:{magpie_port}",
+                "local": local_llm,
+                "ok": bool(self._service_probe(magpie_host, magpie_port)) if local_llm else snap["health"]["llm_ok"],
+                "target": f"{magpie_host}:{magpie_port}" if local_llm else magpie_host,
             },
         }
         snap["console_url"] = self.url
@@ -748,6 +755,19 @@ class LocalWebConsole:
                             )
                             return
                         self._send_json(HTTPStatus.OK, ctrl.get_settings_payload())
+                        return
+
+                    if path == "/api/app/qq-login":
+                        ctrl = console._app_controller
+                        if ctrl is None:
+                            self._send_json(
+                                HTTPStatus.BAD_REQUEST,
+                                {"error": "desktop_disabled", "detail": "当前非一体化桌面宿主模式"},
+                            )
+                            return
+                        raw_qr = (qs.get("qr") or ["1"])[0].strip().lower()
+                        include_qr = raw_qr not in ("0", "false", "no", "off")
+                        self._send_json(HTTPStatus.OK, ctrl.get_qq_login_state(include_qr=include_qr))
                         return
 
                     if path == "/api/app/logs":
@@ -984,6 +1004,17 @@ class LocalWebConsole:
                             return
                         if path == "/api/app/open-llbot":
                             self._send_json(HTTPStatus.OK, ctrl.open_llbot())
+                            return
+                        if path == "/api/app/qq-login/quick":
+                            body = self._read_json_body()
+                            uin = str(body.get("uin") or "").strip()
+                            self._send_json(HTTPStatus.OK, ctrl.qq_quick_login(uin))
+                            return
+                        if path == "/api/app/qq-login/refresh-qr":
+                            self._send_json(HTTPStatus.OK, ctrl.qq_refresh_qr())
+                            return
+                        if path == "/api/app/qq-login/logout":
+                            self._send_json(HTTPStatus.OK, ctrl.qq_logout())
                             return
                         if path == "/api/app/assets":
                             body = self._read_json_body(max_bytes=_MAX_UPLOAD_BODY_BYTES)

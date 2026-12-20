@@ -124,6 +124,7 @@ def _update_env_file(env_path: Path, updates: dict[str, str]) -> None:
     env_path.write_text(
         newline.join(out) + newline,
         encoding="utf-8-sig" if has_bom else "utf-8",
+        newline="",
     )
 
 
@@ -143,9 +144,9 @@ def _format_env_value(val: Any, kind: str) -> tuple[Any, str]:
     return parsed_s, parsed_s
 
 
-def read_safe_settings(env_path: Path, workspace_dir: Path) -> dict[str, Any]:
+def read_safe_settings(env_path: Path, workspace_dir: Path, *, fallback: Settings | None = None) -> dict[str, Any]:
     """读取全部可编辑配置项与密钥已配置布尔态，绝不返回 API Key / Token 明文。"""
-    cur = Settings(_env_file=env_path if env_path.is_file() else None)
+    cur = Settings(_env_file=env_path) if env_path.is_file() else fallback or Settings(_env_file=None)
     values: dict[str, Any] = {}
     for field_name, _env_key, _kind in _PUBLIC_FIELDS:
         values[field_name] = getattr(cur, field_name)
@@ -169,37 +170,36 @@ def save_settings_payload(
     if not isinstance(payload, dict):
         raise ValueError("配置请求体必须为对象")
     updates: dict[str, str] = {}
-    changed_fields: list[str] = []
+    changes: dict[str, Any] = {}
 
     for field_name, env_key, kind in _PUBLIC_FIELDS:
         if field_name not in payload:
             continue
         parsed, env_str = _format_env_value(payload[field_name], kind)
         updates[env_key] = env_str
-        setattr(live_settings, field_name, parsed)
-        changed_fields.append(field_name)
+        changes[field_name] = parsed
 
     for field_name, env_key in _SECRET_FIELDS:
         clear_flag = bool(payload.get(f"clear_{field_name}", False))
         raw_secret = payload.get(field_name)
         if clear_flag:
             updates[env_key] = ""
-            setattr(live_settings, field_name, "")
-            changed_fields.append(field_name)
+            changes[field_name] = ""
         elif isinstance(raw_secret, str) and raw_secret.strip():
             clean_secret = raw_secret.strip()
             if "\n" in clean_secret or "\r" in clean_secret:
                 raise ValueError(f"{field_name} 不允许包含换行符")
             updates[env_key] = clean_secret
-            setattr(live_settings, field_name, clean_secret)
-            changed_fields.append(field_name)
+            changes[field_name] = clean_secret
 
     if updates:
         _update_env_file(env_path, updates)
+        for name, value in changes.items():
+            setattr(live_settings, name, value)
 
     return {
         "ok": True,
-        "changed": changed_fields,
+        "changed": list(changes),
     }
 
 

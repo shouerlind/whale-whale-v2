@@ -250,9 +250,9 @@ class Win32TrayIcon:
                 toggle_label = "停止鲸鲸" if running else "一键启动鲸鲸"
                 user32.AppendMenuW(menu, _MF_STRING, _CMD_TOGGLE, toggle_label)
                 user32.AppendMenuW(menu, _MF_STRING, _CMD_RESTART, "重启鲸鲸")
-                user32.AppendMenuW(menu, _MF_STRING, _CMD_LLBOT, "打开 LLBot 登录/管理页")
+                user32.AppendMenuW(menu, _MF_STRING, _CMD_LLBOT, "QQ 扫码 / 账号状态")
                 user32.AppendMenuW(menu, _MF_SEPARATOR, 0, None)
-                user32.AppendMenuW(menu, _MF_STRING, _CMD_EXIT, "彻底退出鲸鲸（保留 magpie 与 LLBot）")
+                user32.AppendMenuW(menu, _MF_STRING, _CMD_EXIT, "彻底退出鲸鲸")
 
                 pt = wintypes.POINT()
                 user32.GetCursorPos(ctypes.byref(pt))

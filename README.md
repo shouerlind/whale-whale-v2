@@ -42,6 +42,7 @@
 - **习惯分级把关与自我进化**：群友纠偏或夜间自省提炼的行为规范不会直接篡改人格，而是先进入 `HABITS_PENDING.md` 待审队列，经你一键采纳后生效；每次自动更新前都会留下**时光快照**，随时对比 Diff 或一键回滚。
 
 ### 💬 更像真人的群聊节奏与多模态感知
+- **认人和接梗**。多人并行聊天时优先回应点名的群友。翻旧账可按发言人限定，遇到熟悉的群梗还能看到过去怎么接。只有一个人说过的新词先标记为待印证。[设计依据和离线验证方法](docs/chat-research.md)
 - **短防抖聚合**：将群友连续刷屏的几条短消息聚合成一次「瞥一眼」，不抢话、不回错楼。
 - **拟人化输出**：结合消息长度计算自然阅读/打字延迟、长句智能分段、支持精准引用指定楼层，并内置冷场破冰（长时间静默触发，带每日次数上限）。
 - **多模态理解与表达**：
@@ -62,7 +63,7 @@
 ```mermaid
 flowchart LR
     subgraph Channel["1. 极薄通道层"]
-        OB["OneBot 11 正向 WS<br/>(LLBot / NapCat)"]
+        OB["OneBot 11 正向 WS<br/>(无头托管 LLBot / NapCat)"]
     end
 
     subgraph HotPath["2. 实时热路径 (零本地 GPU)"]
@@ -103,7 +104,7 @@ flowchart LR
 <a id="quickstart"></a>
 ## 🚀 快速开始
 
-> **运行环境**：Windows 11 + PowerShell 7 + Python 3.12+ + [`uv`](https://docs.astral.sh/uv/)，以及任意支持 **OneBot 11 正向 WebSocket** 的 QQ 协议端（推荐 [LuckyLilliaBot (LLBot)](https://github.com/LuckyLilliaDev/LuckyLilliaBot) 或 [NapCat](https://github.com/NapNeko/NapCatQQ)）。
+> **运行环境**：Windows 11 + PowerShell 7 + Python 3.12+ + [`uv`](https://docs.astral.sh/uv/)，以及支持 **OneBot 11 正向 WebSocket** 的协议端（推荐 [LuckyLilliaBot (LLBot)](https://github.com/LuckyLilliaDev/LuckyLilliaBot)——支持由鲸鲸在后台无头静默托管，**无需打开官方 QQ 窗口**，扫码与快捷登录均在鲸鲸界面内完成）。
 
 ### 第一步：克隆并同步依赖
 
@@ -125,9 +126,9 @@ cd whale-whale-v2
 
 1. **大模型接口**：填入任意 OpenAI 兼容地址（DeepSeek 官方、OpenRouter、硅基流动或本机代理）、API Key 和模型名；
 2. **QQ 群与身份**：填入目标群号、机器人 QQ 号、主人 QQ 号（可选）及同群其他机器人；
-3. **OneBot 协议端**：确认正向 WebSocket 地址（默认 `ws://127.0.0.1:3001`），若填写了 LLBot `.exe` 路径可实现点开软件自动联动拉起；
+3. **无头 QQ 内核**：确认正向 WebSocket 地址（默认 `ws://127.0.0.1:3001`），填好 `LuckyLillia.exe` 或 `bin/llbot/llbot.js` 路径后，鲸鲸会自动在后台静默无窗口拉起内核（不弹官方 QQ 窗口、不弹黑框），并在鲸鲸主窗口内直接展示 **QQ 二维码 / 一键快捷登录**，退出鲸鲸时自动一并关闭；
 4. **外观与快捷方式（可选）**：可直接上传自定义**软件图标**、**侧边栏头像**与**总览立绘**，并点击刷新开始菜单快捷方式；
-5. 点击 **「保存全部设置」**，再到 **「📚 记忆书架」** 按自己的群氛围微调 `SOUL.md` 和 `GROUP.md`。
+5. 点击 **「保存并启动」**，再到 **「📚 记忆书架」** 按自己的群氛围微调 `SOUL.md` 和 `GROUP.md`。
 
 ### 第三步：先影子旁听，满意后再开麦
 
@@ -215,6 +216,8 @@ cd whale-whale-v2
 | `WHALE2_LLM_API_KEY` | — | 模型 API Key |
 | `WHALE2_FAST_MODEL` / `WHALE2_SLEEP_MODEL` | `deepseek-chat` | 热路径快模型 / 夜间整理模型 |
 | `WHALE2_ONEBOT_WS_URL` | `ws://127.0.0.1:3001` | OneBot 11 正向 WebSocket 地址 |
+| `WHALE2_LLBOT_EXE_PATH` | 空 | 无头 QQ 内核路径（`LuckyLillia.exe` 或 `llbot.js`，配置后自动静默后台拉起） |
+| `WHALE2_LLBOT_WEBUI_URL` | `http://127.0.0.1:3081` | 本机回环登录桥接地址（用于鲸鲸内直接扫码/快捷登录） |
 | `WHALE2_SHADOW_MODE` | `true` | `true` 仅旁听落日志，`false` 正式群发 |
 | `WHALE2_GROUP_ID` / `WHALE2_SELF_ID` | — | 目标 QQ 群号 / 机器人自身 QQ 号 |
 | `WHALE2_OWNER_IDS` | — | 主人 QQ 白名单（逗号分隔，启用私聊遥控与故障告警） |

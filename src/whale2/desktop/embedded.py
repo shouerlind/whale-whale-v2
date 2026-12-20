@@ -1,0 +1,59 @@
+"""在桌面进程的工作线程里运行群聊事件循环并管理 SQLite 连接。"""
+
+from __future__ import annotations
+
+import asyncio
+import sqlite3
+import threading
+from typing import TYPE_CHECKING
+
+from whale2.config import Settings
+from whale2.runtime.bootstrap import run_configured
+from whale2.runtime.lock import InstanceLockError
+
+if TYPE_CHECKING:
+    from whale2.runtime.context import GroupContext
+    from whale2.runtime.runner import WhaleRuntime
+
+
+class EmbeddedRuntime(threading.Thread):
+    def __init__(self, settings: Settings) -> None:
+        super().__init__(name="whale2-runtime", daemon=True)
+        self.settings = settings.model_copy(update={"web_console_enabled": False})
+        self.context: GroupContext | None = None
+        self.error = ""
+        self._task: asyncio.Task | None = None
+        self._stopping = threading.Event()
+
+    def run(self) -> None:
+        try:
+            asyncio.run(self._run())
+        except asyncio.CancelledError:
+            pass
+        except InstanceLockError:
+            self.error = "已有鲸鲸实例在运行，请先停止旧实例"
+        except OSError as exc:
+            self.error = f"鲸鲸启动失败（系统错误 {exc.errno}）"
+        except (RuntimeError, ValueError, sqlite3.Error) as exc:
+            self.error = f"运行时已停止（{type(exc).__name__}）"
+        finally:
+            self._task = None
+            self.context = None
+
+    async def _run(self) -> None:
+        self._task = asyncio.current_task()
+        if not self._stopping.is_set():
+            await run_configured(self.settings, self._ready)
+
+    def _ready(self, runtime: WhaleRuntime) -> None:
+        self.context = runtime.ctx
+
+    def stop(self) -> None:
+        self._stopping.set()
+        task = self._task
+        if task and not task.done():
+            try:
+                task.get_loop().call_soon_threadsafe(task.cancel)
+            except RuntimeError:
+                pass  # 运行时已自行关闭
+        self.join(timeout=8)

@@ -36,7 +36,7 @@ class Settings(BaseSettings):
     llm_timeout_seconds: float = 20.0
     sleep_timeout_seconds: float = 90.0  # 睡眠期离线整理长输出 JSON 独立超时，不拖慢热路径
 
-    # QQ 协议端（LLBot / OneBot 11 正向 WebSocket）
+    # QQ 协议端（无头 LLBot / OneBot 11 正向 WebSocket）
     onebot_ws_url: str = "ws://127.0.0.1:3001"
     onebot_access_token: str = ""
     shadow_mode: bool = True  # True = 只看不发，写入 data/shadow_log.jsonl；False = 真发群消息
@@ -100,7 +100,7 @@ class Settings(BaseSettings):
     web_console_host: str = "127.0.0.1"
     web_console_port: int = 18345
 
-    # 一体化桌面宿主：可选原地静默托管本地代理与 QQ 协议端（留空则跳过自动拉起）
+    # 一体化桌面宿主：原地静默托管无头 QQ 内核（LuckyLillia / LLBot）与可选本地代理
     magpie_exe_path: str = ""
     llbot_exe_path: str = ""
     llbot_webui_url: str = "http://127.0.0.1:3081"

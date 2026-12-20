@@ -17,7 +17,12 @@ from whale2.config import Settings
 from whale2.legacy_db import ChatMessage
 from whale2.memory.store import L0Store
 from whale2.runtime.guards import RateFuse
-from whale2.runtime.lock import InstanceLockError, SingleInstanceLock, is_pid_alive
+from whale2.runtime.lock import (
+    InstanceLockError,
+    ProcessIdentity,
+    SingleInstanceLock,
+    is_pid_alive,
+)
 from whale2.runtime.runner import (
     DAILY_COUNTERS_KEY,
     RATE_FUSE_STATE_KEY,
@@ -111,6 +116,43 @@ def test_single_instance_lock_blocks_live_pid_and_reclaims_stale_pid(tmp_path: P
     assert lock_file.exists()
     third.release()
 
+
+def test_single_instance_lock_reclaims_recycled_windows_pid(tmp_path: Path) -> None:
+    """复现 Windows PID 复用：旧锁残留 PID 被浏览器进程复用时，应自动识别并安全接管。"""
+    lock_file = tmp_path / "whale2.pid"
+    # 1. 旧版锁文件只记录了 pid 和 started_at，但该 PID 已被 msedge.exe 复用
+    lock_file.write_text(
+        json.dumps({"pid": 27356, "started_at": "2026-12-19T14:40:55+08:00"}),
+        encoding="utf-8",
+    )
+
+    def _inspect_edge(pid: int) -> ProcessIdentity:
+        if pid == 27356:
+            return ProcessIdentity(alive=True, create_time_100ns=134100000000000000, image_name="msedge.exe")
+        return ProcessIdentity(alive=True, create_time_100ns=134100009990000000, image_name="pythonw.exe")
+
+    lock = SingleInstanceLock(lock_file, pid=31860, inspect_fn=_inspect_edge)
+    lock.acquire()
+    saved = json.loads(lock_file.read_text(encoding="utf-8"))
+    assert saved["pid"] == 31860
+    assert saved["image_name"] == "pythonw.exe"
+    assert saved["create_time_100ns"] == 134100009990000000
+
+    # 2. 同名 pythonw.exe 但内核创建时间已变（PID 被新 pythonw 复用），同样应安全接管
+    def _inspect_reused_python(pid: int) -> ProcessIdentity:
+        if pid == 31860:
+            return ProcessIdentity(alive=True, create_time_100ns=134100019990000000, image_name="pythonw.exe")
+        return ProcessIdentity(alive=True, create_time_100ns=134100029990000000, image_name="pythonw.exe")
+
+    next_lock = SingleInstanceLock(lock_file, pid=40001, inspect_fn=_inspect_reused_python)
+    next_lock.acquire()
+    assert json.loads(lock_file.read_text(encoding="utf-8"))["pid"] == 40001
+
+    # 3. PID、映像名与内核创建时间完全一致时，说明真是活体鲸鲸，必须坚决拦截双开
+    dup_lock = SingleInstanceLock(lock_file, pid=40002, inspect_fn=_inspect_reused_python)
+    with pytest.raises(InstanceLockError, match="40001"):
+        dup_lock.acquire()
+
     # 损坏的空锁文件也能被自动接管
     lock_file.write_text("not-valid-pid", encoding="utf-8")
     with SingleInstanceLock(lock_file, pid=44444, is_alive_fn=lambda _: True) as ctx_lock:
@@ -157,6 +199,7 @@ def test_rate_fuse_and_voice_state_roundtrip_and_expiry() -> None:
 async def test_runtime_persists_quotas_across_restart_and_resets_next_day(tmp_path: Path) -> None:
     db_path = tmp_path / "v2_l0.db"
     settings = Settings(
+        _env_file=None,
         shadow_mode=False,
         l0_db_path=db_path,
         shadow_log_path=tmp_path / "shadow.jsonl",
@@ -234,6 +277,7 @@ async def test_runtime_graceful_aclose_cancels_tasks_checkpoints_wal_and_release
     l0.append_many([ChatMessage("m1", int(time.time() * 1000), "u1", "阿哲", "测试 WAL", False)])
     channel = _DummyChannel()
     settings = Settings(
+        _env_file=None,
         shadow_mode=True,
         l0_db_path=db_path,
         shadow_log_path=tmp_path / "shadow.jsonl",

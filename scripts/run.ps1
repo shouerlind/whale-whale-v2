@@ -1,6 +1,6 @@
 ﻿param(
     [Parameter(Position = 0)]
-    [ValidateSet("sync", "test", "extract", "eval", "regress", "sleep", "warmup", "run", "import-legacy", "stats", "checkin", "gui", "app", "shortcut")]
+    [ValidateSet("sync", "test", "extract", "eval", "regress", "sleep", "warmup", "run", "import-legacy", "stats", "checkin", "gui", "app", "package", "shortcut")]
     [string]$Task = "test",
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]]$ExtraArgs
@@ -58,6 +58,8 @@ try {
 
     $env:PYTHONPATH = "$RepoRoot\.venv\Lib\site-packages;$RepoRoot\src"
     $env:PYTHONUNBUFFERED = "1"
+    $env:PYTHONUTF8 = "1"
+    $env:PYTHONIOENCODING = "utf-8"
 
     switch ($Task) {
         "test" { & $PythonExe -m pytest -v @ExtraArgs }
@@ -78,11 +80,27 @@ try {
             exit 0
         }
         "app" {
-            # 一体化桌面宿主：无黑框后台常驻托盘 + 自动联启 magpie/LLBot/鲸鲸 + 独立应用窗口
+            # 一体化桌面宿主：无黑框后台常驻托盘 + 无头静默托管 LLBot 与鲸鲸 + 独立应用窗口
             Start-Process -FilePath $PythonwExe `
                 -ArgumentList @("-m", "whale2.desktop.app") `
                 -WorkingDirectory $RepoRoot
             exit 0
+        }
+        "package" {
+            $BuildPath = Join-Path $RepoRoot "bin/desktop-build"
+            New-Item -ItemType Directory -Path $BuildPath -Force | Out-Null
+            $PackArgs = @(
+                "--onefile", "--windowed", "--noconfirm", "--noupx", "--log-level", "WARN",
+                "--name", "WhaleWhale", "--icon", "$RepoRoot/src/whale2/web/static/whale.ico",
+                "--workpath", $BuildPath, "--specpath", $BuildPath, "--distpath", "$RepoRoot/dist",
+                "--paths", "$RepoRoot/src",
+                "--add-data", "$RepoRoot/src/whale2/web/static:whale2/web/static",
+                "--add-data", "$RepoRoot/templates/workspace:templates/workspace",
+                "--collect-submodules", "websockets.asyncio",
+                "--hidden-import", "websockets.asyncio.client",
+                "$RepoRoot/src/whale2/desktop/app.py"
+            )
+            & $PythonExe -m PyInstaller @PackArgs
         }
         "shortcut" {
             $CustomIconPath = Join-Path $RepoRoot "workspace\assets\app.ico"

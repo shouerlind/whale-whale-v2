@@ -22,7 +22,11 @@ from whale2.memory.workspace import MemoryWorkspace
 from whale2.runtime.context import GroupContext
 from whale2.web.server import LocalWebConsole
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
+PACKAGED = bool(getattr(sys, "frozen", False))
+REPO_ROOT = (
+    Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "WhaleWhale" / "Desktop"
+    if PACKAGED else Path(__file__).resolve().parents[3]
+)
 _NO_PROXY_OPENER = build_opener(ProxyHandler({}))
 
 
@@ -198,6 +202,7 @@ class DesktopAppHost:
         l0_path = _resolve_repo_path(self.repo_root, self.settings.l0_db_path)
         self.settings.workspace_dir = ws_dir
         self.settings.l0_db_path = l0_path
+        self.settings.pid_lock_path = _resolve_repo_path(self.repo_root, self.settings.pid_lock_path)
         self.settings.shadow_log_path = _resolve_repo_path(
             self.repo_root, self.settings.shadow_log_path
         )
@@ -245,7 +250,7 @@ class DesktopAppHost:
 
     def _open_llbot_safe(self) -> None:
         try:
-            self.supervisor.open_llbot()
+            open_desktop_window(f"{self.console.url}/#qq-login", self.profile_dir)
         except Exception:
             pass
 
@@ -259,7 +264,8 @@ class DesktopAppHost:
     def run_forever(self) -> None:
         self.console.start()
         self.tray.start()
-        self.open_window()
+        if "--no-window" not in sys.argv[1:]:
+            self.open_window()
         self.supervisor.start_bootstrap_async(launch_deps=True)
         try:
             while not self._stop_event.is_set():
@@ -268,20 +274,37 @@ class DesktopAppHost:
             pass
         finally:
             self.supervisor.stop_whale()
+            self.supervisor.stop_managed_llbot()
             self.tray.stop()
             self.console.stop()
             self.l0.close()
 
 
 def main() -> None:
+    REPO_ROOT.mkdir(parents=True, exist_ok=True)
     os.chdir(REPO_ROOT)
-    settings = load_settings()
+    first_launch = PACKAGED and not (REPO_ROOT / ".env").exists()
+    if first_launch:
+        settings = Settings(
+            _env_file=None,
+            llm_base_url="https://api.deepseek.com/v1",
+            fast_model="deepseek-chat",
+            sleep_model="deepseek-chat",
+            vision_model="deepseek-chat",
+            llm_api_key="",
+        )
+    else:
+        settings = load_settings()
     url = f"http://{settings.web_console_host}:{settings.web_console_port}"
     existing = probe_existing_console(url)
     if existing is not None:
-        open_desktop_window(url, REPO_ROOT / "data" / "app_window_profile")
+        if "--no-window" not in sys.argv[1:]:
+            open_desktop_window(url, REPO_ROOT / "data" / "app_window_profile")
         return
     host = DesktopAppHost(REPO_ROOT, settings)
+    if sys.stdout is None:
+        # pythonw 没有控制台，将进程内运行时的输出交给已有日志面板。
+        sys.stdout = host.supervisor.log_stream()
     host.run_forever()
 
 

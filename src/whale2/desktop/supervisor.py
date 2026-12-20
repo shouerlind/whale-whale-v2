@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import io
 import json
 import os
+import re
 import socket
 import subprocess
+import sys
 import threading
 import time
 import webbrowser
@@ -15,6 +18,8 @@ from urllib.parse import urlparse
 from urllib.request import ProxyHandler, Request, build_opener
 
 from whale2.config import Settings
+from whale2.desktop.embedded import EmbeddedRuntime
+from whale2.desktop.llbot_bridge import LLBotLoginBridge, resolve_headless_llbot
 from whale2.desktop.settings_store import (
     get_assets_status,
     read_safe_settings,
@@ -29,12 +34,23 @@ from whale2.launcher_ui import (
     append_daily_log,
     port_is_open,
     read_shadow_mode,
-    resolve_base_python,
     write_shadow_mode,
 )
 
 CST = timezone(timedelta(hours=8))
 _NO_PROXY_OPENER = build_opener(ProxyHandler({}))
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_QR_ART_CHARS = frozenset("█▄▀▌▐░▒▓■□ ")
+
+
+def _clean_llbot_log_line(raw: str) -> str:
+    clean = _ANSI_RE.sub("", str(raw)).strip()
+    if not clean:
+        return ""
+    # 过滤控制台字符画二维码行，鲸鲸界面直接展示高清二维码图片
+    if len(clean) >= 12 and all(ch in _QR_ART_CHARS for ch in clean):
+        return ""
+    return clean
 
 
 def _to_optional_path(raw: Path | str | None) -> Path | None:
@@ -46,6 +62,8 @@ def _to_optional_path(raw: Path | str | None) -> Path | None:
 
 def _is_loopback_host(host: str) -> bool:
     return host.strip().lower() in ("127.0.0.1", "localhost", "::1")
+
+
 def _parse_host_port(url: str, default_host: str, default_port: int) -> tuple[str, int]:
     try:
         parsed = urlparse(url)
@@ -84,40 +102,12 @@ def _default_launch_llbot(exe_path: Path) -> None:
     )
 
 
-def _default_spawn_whale(
-    repo_root: Path,
-    internal_port: int,
-) -> subprocess.Popen[str]:
-    python = resolve_base_python(repo_root)
-    env = os.environ.copy()
-    env["PYTHONPATH"] = f"{repo_root / '.venv' / 'Lib' / 'site-packages'};{repo_root / 'src'}"
-    env["PYTHONUNBUFFERED"] = "1"
-    env["PYTHONUTF8"] = "1"
-    env["PYTHONIOENCODING"] = "utf-8"
-    env["WHALE2_WEB_CONSOLE_ENABLED"] = "true"
-    env["WHALE2_WEB_CONSOLE_HOST"] = "127.0.0.1"
-    env["WHALE2_WEB_CONSOLE_PORT"] = str(internal_port)
-    return subprocess.Popen(
-        [str(python), "-m", "whale2.runtime.runner"],
-        cwd=str(repo_root),
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        bufsize=1,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
-
-
 class DesktopSupervisor:
     """
-    一体化桌面后台管家（选项 A：原地静默托管 magpie 与 LLBot，彻底退出时只关鲸鲸，不碰外部引擎）：
-    - 点开即自动联启：magpie (3425) -> LLBot (3001) -> 鲸鲸 2.0 主进程；
-    - 若 LLBot 超过等待时间仍未就绪，自动进入「等待 QQ 扫码登录」守候态，登录成功后自动拉起鲸鲸；
-    - 统一收集鲸鲸实时输出日志到内存环与 logs/whale2-YYYYMMDD.log；
-    - 子进程运行期间代理实时状态接口，停机期间平滑回落本地只读快照。
+    一体化桌面后台管家：
+    - 静默无头托管 LLBot（`node bin/llbot/llbot.js --webui-port=... --parent-pid=...`，无窗口/无黑框）；
+    - 在鲸鲸进程内运行大脑与本机管理台，并桥接 QQ 扫码、一键快捷登录与账号状态；
+    - 仅当 LLBot 由鲸鲸自行拉起时在退出鲸鲸时一并回收；外部已运行实例保持不动。
     """
 
     def __init__(
@@ -127,11 +117,12 @@ class DesktopSupervisor:
         *,
         probe_fn: Callable[[str, int], bool] | None = None,
         launch_magpie_fn: Callable[[Path], None] | None = None,
-        launch_llbot_fn: Callable[[Path], None] | None = None,
+        launch_llbot_fn: Callable[[Path], Any] | None = None,
         spawn_whale_fn: Callable[[Path, int], Any] | None = None,
         open_url_fn: Callable[[str], None] | None = None,
         open_folder_fn: Callable[[Path], None] | None = None,
         on_shutdown: Callable[[], None] | None = None,
+        login_bridge_factory: Callable[[str, str], LLBotLoginBridge] | None = None,
         magpie_wait_seconds: float = 15.0,
         llbot_wait_seconds: float = 30.0,
         poll_interval_seconds: float = 1.0,
@@ -141,11 +132,14 @@ class DesktopSupervisor:
         self.settings = settings
         self._probe = probe_fn or (lambda host, port: port_is_open(host, port, timeout=0.35))
         self._launch_magpie = launch_magpie_fn or _default_launch_magpie
-        self._launch_llbot = launch_llbot_fn or _default_launch_llbot
-        self._spawn_whale = spawn_whale_fn or _default_spawn_whale
+        self._custom_launch_llbot = launch_llbot_fn
+        self._spawn_whale = spawn_whale_fn
         self._open_url = open_url_fn or (lambda url: webbrowser.open(url))
         self._open_folder = open_folder_fn or self._default_open_folder
         self._on_shutdown = on_shutdown
+        self._login_bridge_factory = login_bridge_factory or (
+            lambda url, exe: LLBotLoginBridge(url, exe)
+        )
         self._magpie_wait_seconds = float(magpie_wait_seconds)
         self._llbot_wait_seconds = float(llbot_wait_seconds)
         self._poll_interval = max(0.02, float(poll_interval_seconds))
@@ -162,12 +156,15 @@ class DesktopSupervisor:
 
         self._lock = threading.RLock()
         self._proc: Any | None = None
+        self._embedded: EmbeddedRuntime | None = None
+        self._managed_llbot_proc: Any | None = None
+        self._bootstrap_thread: threading.Thread | None = None
         self._internal_port: int | None = None
         self._phase = "idle"
         self._message = "准备就绪"
         self._steps: dict[str, dict[str, str]] = {
-            "magpie": {"id": "magpie", "label": "magpie 代理", "state": "pending", "detail": "待检测"},
-            "llbot": {"id": "llbot", "label": "LLBot 协议端", "state": "pending", "detail": "待检测"},
+            "magpie": {"id": "magpie", "label": "模型接口", "state": "pending", "detail": "待检测"},
+            "llbot": {"id": "llbot", "label": "无头 QQ 内核", "state": "pending", "detail": "待检测"},
             "whale": {"id": "whale", "label": "鲸鲸 2.0 大脑", "state": "pending", "detail": "待启动"},
         }
         self._bootstrap_active = False
@@ -184,6 +181,16 @@ class DesktopSupervisor:
             os.startfile(str(target))  # type: ignore[attr-defined]
         else:
             subprocess.Popen(["explorer.exe", str(target)])
+
+    def log_stream(self) -> io.TextIOBase:
+        record = self._record_log
+
+        class ConsoleStream(io.TextIOBase):
+            def write(self, text: str) -> int:
+                record(text)
+                return len(text)
+
+        return ConsoleStream()
 
     def _record_log(self, line: str, *, persist: bool = True) -> None:
         clean = str(line).rstrip("\r\n")
@@ -212,11 +219,24 @@ class DesktopSupervisor:
 
     def is_whale_running(self) -> bool:
         with self._lock:
+            if self._embedded:
+                return self._embedded.is_alive()
             return self._proc is not None and self._proc.poll() is None
+
+    @property
+    def embedded_context(self) -> Any | None:
+        worker = self._embedded
+        return worker.context if worker else None
+
+    def is_managed_llbot_running(self) -> bool:
+        with self._lock:
+            return self._managed_llbot_proc is not None and self._managed_llbot_proc.poll() is None
 
     @property
     def whale_pid(self) -> int | None:
         with self._lock:
+            if self._embedded and self._embedded.is_alive():
+                return os.getpid()
             if self._proc is not None and self._proc.poll() is None:
                 return int(getattr(self._proc, "pid", 0) or 0) or None
             return None
@@ -229,12 +249,18 @@ class DesktopSupervisor:
             return None
 
     def get_shadow_mode(self) -> bool:
+        if ctx := self.embedded_context:
+            return ctx.settings.shadow_mode
+        if self._spawn_whale is None:
+            return self.settings.shadow_mode
         return read_shadow_mode(self.repo_root / ".env")
 
     def set_shadow_mode(self, enabled: bool, *, restart_if_running: bool = False) -> dict[str, Any]:
         env_path = self.repo_root / ".env"
         write_shadow_mode(env_path, bool(enabled))
         self.settings.shadow_mode = bool(enabled)
+        if ctx := self.embedded_context:
+            ctx.settings.shadow_mode = bool(enabled)
         label = "影子旁听（只看不发）" if enabled else "正式发言（会往群里发消息）"
         self._record_log(f"[launcher] 已切换运行模式：{label}")
         restarted = False
@@ -286,15 +312,21 @@ class DesktopSupervisor:
         self._reload_settings_paths()
         magpie_exe = self._magpie_exe()
         llbot_exe = self._llbot_exe()
+        headless_spec = (
+            resolve_headless_llbot(llbot_exe, webui_port=self.llbot_webui_port)
+            if llbot_exe is not None
+            else None
+        )
         is_local_llm = _is_loopback_host(self.magpie_host)
         magpie_ok = (
             bool(self._probe(self.magpie_host, self.magpie_port))
             if is_local_llm
             else bool(self.settings.llm_base_url.strip())
         )
+        running = self.is_whale_running()
         llbot_ok = bool(self._probe(self.llbot_host, self.llbot_port))
         llbot_webui_ok = bool(self._probe(self.llbot_webui_host, self.llbot_webui_port))
-        running = self.is_whale_running()
+        llbot_managed = self.is_managed_llbot_running()
         pid = self.whale_pid
         shadow_mode = self.get_shadow_mode()
         needs_setup = not (self.settings.group_id.strip() and self.settings.llm_base_url.strip())
@@ -313,18 +345,23 @@ class DesktopSupervisor:
 
             # 实时同步三步指示灯与真实端口状态
             if not is_local_llm:
+                steps[0]["label"] = "模型 API"
                 steps[0]["state"] = "ready"
                 steps[0]["detail"] = f"直连 API ({self.magpie_host})"
             elif magpie_ok:
+                steps[0]["label"] = "本地代理"
                 steps[0]["state"] = "ready"
                 steps[0]["detail"] = f"在线 ({self.magpie_host}:{self.magpie_port})"
             elif steps[0]["state"] == "ready":
+                steps[0]["label"] = "本地代理"
                 steps[0]["state"] = "pending"
                 steps[0]["detail"] = "未连接"
 
+            steps[1]["label"] = "无头 QQ 内核" if (llbot_managed or headless_spec) else "LLBot 协议端"
             if llbot_ok:
                 steps[1]["state"] = "ready"
-                steps[1]["detail"] = f"已连接 ({self.llbot_host}:{self.llbot_port})"
+                tag = "后台无头运行中" if llbot_managed else "已连接"
+                steps[1]["detail"] = f"{tag} ({self.llbot_host}:{self.llbot_port})"
             elif steps[1]["state"] == "ready":
                 steps[1]["state"] = "pending"
                 steps[1]["detail"] = "未连接"
@@ -335,9 +372,13 @@ class DesktopSupervisor:
             elif steps[2]["state"] == "ready":
                 steps[2]["state"] = "stopped"
                 steps[2]["detail"] = "已停止"
+            if self._embedded and self._embedded.error:
+                phase, message = "error", self._embedded.error
+                steps[-1].update(state="error", detail="启动失败")
 
         return {
             "desktop_mode": True,
+            "standalone": bool(getattr(sys, "frozen", False)),
             "phase": phase,
             "message": message,
             "shadow_mode": shadow_mode,
@@ -348,6 +389,8 @@ class DesktopSupervisor:
             "needs_llbot_login": (not llbot_ok and phase == "waiting_llbot_login"),
             "llbot_webui_url": self.settings.llbot_webui_url,
             "llbot_webui_ok": llbot_webui_ok,
+            "llbot_headless_managed": llbot_managed,
+            "llbot_headless_available": headless_spec is not None,
             "services": {
                 "magpie": {
                     "ok": magpie_ok,
@@ -358,6 +401,8 @@ class DesktopSupervisor:
                 },
                 "llbot": {
                     "ok": llbot_ok,
+                    "headless_managed": llbot_managed,
+                    "headless_available": headless_spec is not None,
                     "target": f"{self.llbot_host}:{self.llbot_port}",
                     "exe": str(llbot_exe) if llbot_exe else "",
                     "exe_exists": bool(llbot_exe and llbot_exe.exists()),
@@ -409,38 +454,197 @@ class DesktopSupervisor:
         self._record_log("[launcher] magpie 启动等待超时（127.0.0.1:3425 未就绪）")
         return False
 
+    def _pump_llbot_output(self, proc: Any) -> None:
+        stdout = getattr(proc, "stdout", None)
+        if stdout is not None:
+            try:
+                for raw_line in stdout:
+                    clean = _clean_llbot_log_line(raw_line)
+                    if clean:
+                        line = clean if clean.lower().startswith("[llbot]") else f"[llbot] {clean}"
+                        self._record_log(line)
+            except Exception:
+                pass
+        exit_code = proc.wait()
+        self._record_log(f"[launcher] 后台无头 QQ 内核已退出（exit={exit_code}）")
+        with self._lock:
+            if self._managed_llbot_proc is proc:
+                self._managed_llbot_proc = None
+
+    def _spawn_llbot_headless_or_fallback(self, exe: Path) -> bool:
+        """优先以无头 Node 子进程方式后台静默启动 LLBot；非 V9 目录结构则回落默认方式。"""
+        if self._custom_launch_llbot is not None:
+            res = self._custom_launch_llbot(exe)
+            if res is not None and hasattr(res, "poll"):
+                with self._lock:
+                    self._managed_llbot_proc = res
+                threading.Thread(
+                    target=self._pump_llbot_output,
+                    args=(res,),
+                    name="whale2-llbot-log-pump",
+                    daemon=True,
+                ).start()
+                return True
+            return False
+
+        spec = resolve_headless_llbot(
+            exe,
+            webui_port=self.llbot_webui_port,
+            parent_pid=os.getpid(),
+        )
+        if spec is None:
+            self._record_log(f"[launcher] 未检测到 bin/llbot/llbot.js 或 node，使用兼容方式启动：{exe}")
+            _default_launch_llbot(exe)
+            return False
+
+        proc = subprocess.Popen(
+            spec.command,
+            cwd=str(spec.cwd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        with self._lock:
+            self._managed_llbot_proc = proc
+        self._record_log(
+            f"[launcher] 已后台无头静默启动 QQ 内核（无弹窗，PID {proc.pid}，WebUI :{self.llbot_webui_port}）"
+        )
+        threading.Thread(
+            target=self._pump_llbot_output,
+            args=(proc,),
+            name="whale2-llbot-log-pump",
+            daemon=True,
+        ).start()
+        return True
+
+    def stop_managed_llbot(self) -> dict[str, Any]:
+        """仅回收由鲸鲸本次亲自启动的无头 LLBot 子进程，绝不误杀用户外部手动开启的实例。"""
+        with self._lock:
+            proc = self._managed_llbot_proc
+            self._managed_llbot_proc = None
+        if proc is None:
+            return {"ok": True, "was_running": False}
+        if proc.poll() is not None:
+            return {"ok": True, "was_running": False}
+        pid = int(getattr(proc, "pid", 0) or 0)
+        self._record_log(f"[launcher] 正在关闭鲸鲸托管的无头 QQ 内核（PID {pid}）…")
+        try:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                if sys.platform == "win32" and pid > 0:
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                        check=False,
+                    )
+                else:
+                    proc.kill()
+                proc.wait(timeout=2)
+        except OSError:
+            pass
+        return {"ok": True, "was_running": True}
+
+    def _login_bridge(self) -> LLBotLoginBridge:
+        self._reload_settings_paths()
+        return self._login_bridge_factory(
+            self.settings.llbot_webui_url,
+            self.settings.llbot_exe_path,
+        )
+
+    def get_qq_login_state(self, *, include_qr: bool = True) -> dict[str, Any]:
+        """获取内置 QQ 登录态、快捷登录账号列表与二维码（仅本机回环）。"""
+        self._reload_settings_paths()
+        bridge = self._login_bridge()
+        panel = bridge.get_login_panel(include_qr=include_qr)
+        panel["webui_url"] = self.settings.llbot_webui_url
+        panel["headless_managed"] = self.is_managed_llbot_running()
+        panel["onebot_ready"] = bool(self._probe(self.llbot_host, self.llbot_port))
+        return panel
+
+    def qq_quick_login(self, uin: str) -> dict[str, Any]:
+        res = self._login_bridge().quick_login(uin)
+        if res.get("ok"):
+            self._record_log("[launcher] 已在鲸鲸内发起 QQ 一键快捷登录")
+        return res
+
+    def qq_refresh_qr(self) -> dict[str, Any]:
+        return self._login_bridge().refresh_qr()
+
+    def qq_logout(self) -> dict[str, Any]:
+        res = self._login_bridge().logout()
+        if res.get("ok"):
+            self._record_log("[launcher] 已退出当前 QQ 登录，可重新扫码切换账号")
+        return res
+
     def ensure_llbot(self) -> bool:
         self._reload_settings_paths()
         if self._probe(self.llbot_host, self.llbot_port):
             self._set_step("llbot", "ready", f"已连接 ({self.llbot_port})")
             return True
-        exe = self._llbot_exe()
-        if exe is None:
-            self._set_step("llbot", "waiting_login", "请先启动 OneBot 协议端")
-            self._record_log("[launcher] 未配置 LLBot 路径（WHALE2_LLBOT_EXE_PATH），等待 OneBot 11 端口上线…")
-            return False
-        if not exe.exists():
-            self._set_step("llbot", "error", f"未找到 {exe.name}")
-            self._record_log(f"[launcher] 未找到 LLBot 可执行文件：{exe}")
-            return False
-        self._set_step("llbot", "starting", "正在拉起协议端…")
-        self._record_log(f"[launcher] 正在原地拉起 LLBot：{exe}")
-        try:
-            self._launch_llbot(exe)
-        except Exception as exc:
-            self._set_step("llbot", "error", f"启动失败：{exc}")
-            self._record_log(f"[launcher] 拉起 LLBot 失败：{exc!r}")
-            return False
-        if self._wait_for_port(self.llbot_host, self.llbot_port, self._llbot_wait_seconds):
+        already_webui = bool(self._probe(self.llbot_webui_host, self.llbot_webui_port))
+        if not already_webui and not self.is_managed_llbot_running():
+            exe = self._llbot_exe()
+            if exe is None:
+                self._set_step("llbot", "waiting_login", "请先配置无头 QQ 内核路径")
+                self._record_log("[launcher] 未配置 LLBot 路径（WHALE2_LLBOT_EXE_PATH），等待 OneBot 11 端口上线…")
+                return False
+            if not exe.exists():
+                self._set_step("llbot", "error", f"未找到 {exe.name}")
+                self._record_log(f"[launcher] 未找到 LLBot 可执行文件：{exe}")
+                return False
+            self._set_step("llbot", "starting", "正在静默拉起无头内核…")
+            try:
+                self._spawn_llbot_headless_or_fallback(exe)
+            except Exception as exc:
+                self._set_step("llbot", "error", f"启动失败：{exc}")
+                self._record_log(f"[launcher] 拉起无头 QQ 内核失败：{exc!r}")
+                return False
+
+        # 等待 OneBot 端口上线；若 WebUI 已启动且明确告知 QQ 未登录，提前放行进入鲸鲸内置扫码态
+        deadline = time.monotonic() + max(0.0, self._llbot_wait_seconds)
+        auto_login_grace_until = time.monotonic() + min(3.5, max(0.0, self._llbot_wait_seconds))
+        while time.monotonic() < deadline:
+            if self._cancel_bootstrap.is_set() or self._shutdown_event.is_set():
+                return False
+            if self._probe(self.llbot_host, self.llbot_port):
+                self._set_step("llbot", "ready", f"已连接 ({self.llbot_port})")
+                self._record_log("[launcher] QQ 协议通道已连接")
+                return True
+            if (
+                time.monotonic() >= auto_login_grace_until
+                and self._probe(self.llbot_webui_host, self.llbot_webui_port)
+            ):
+                panel = self._login_bridge().get_login_panel(include_qr=False)
+                if panel.get("available") and not panel.get("online"):
+                    return False
+            time.sleep(self._poll_interval)
+        if self._probe(self.llbot_host, self.llbot_port):
             self._set_step("llbot", "ready", f"已连接 ({self.llbot_port})")
-            self._record_log("[launcher] LLBot 协议端已连接")
+            self._record_log("[launcher] QQ 协议通道已连接")
             return True
         return False
 
     def start_whale_process(self) -> dict[str, Any]:
         with self._lock:
-            if self._proc is not None and self._proc.poll() is None:
+            if self.is_whale_running():
                 return {"ok": True, "already_running": True, "pid": self.whale_pid}
+            self._embedded = None
+            if self._spawn_whale is None:
+                self._embedded = EmbeddedRuntime(self.settings)
+                self._embedded.start()
+                self._phase = "running"
+                self._message = "鲸鲸已就绪，正在后台守护群聊"
+                self._set_step("whale", "ready", f"运行中 (PID {os.getpid()})")
+                self._record_log("[launcher] 已在桌面进程内启动鲸鲸 2.0 大脑")
+                return {"ok": True, "pid": os.getpid()}
             internal_port = _find_free_loopback_port(18346)
             self._set_step("whale", "starting", "正在唤醒鲸鲸…")
             try:
@@ -488,15 +692,29 @@ class DesktopSupervisor:
     def stop_whale(self) -> dict[str, Any]:
         """停止鲸鲸主进程并取消正在等待的联启，但严格保留 magpie 与 LLBot（选项 A）。"""
         self._cancel_bootstrap.set()
+        thread = self._bootstrap_thread
+        if thread and thread.is_alive():
+            thread.join(timeout=3)
         with self._lock:
             proc = self._proc
+            worker = self._embedded
+        if worker:
+            was_running = worker.is_alive()
+            worker.stop()
+            if worker.is_alive():
+                return {"ok": False, "error": "鲸鲸运行时仍在关闭，请稍后重试"}
+            with self._lock:
+                self._embedded = None
+                self._phase, self._message = "stopped", "鲸鲸已停止"
+                self._set_step("whale", "stopped", "已停止")
+            return {"ok": True, "was_running": was_running}
         if proc is None:
             with self._lock:
                 self._phase = "stopped"
                 self._message = "鲸鲸已停止"
                 self._set_step("whale", "stopped", "已停止")
             return {"ok": True, "was_running": False}
-        self._record_log("[launcher] 正在优雅停止鲸鲸 2.0（保留 magpie 与 LLBot）…")
+        self._record_log("[launcher] 正在停止鲸鲸 2.0…")
         try:
             if proc.poll() is None:
                 proc.terminate()
@@ -518,7 +736,9 @@ class DesktopSupervisor:
         return {"ok": True, "was_running": True}
 
     def restart_whale(self) -> dict[str, Any]:
-        self.stop_whale()
+        stopped = self.stop_whale()
+        if not stopped["ok"]:
+            return stopped
         return self.start_bootstrap_async()
 
     def start_bootstrap_async(self, *, launch_deps: bool = True) -> dict[str, Any]:
@@ -530,45 +750,45 @@ class DesktopSupervisor:
             self._bootstrap_active = True
             self._cancel_bootstrap.clear()
             self._phase = "bootstrapping"
-            self._message = "正在自动检查并唤醒依赖引擎…"
-            self._set_step("whale", "pending", "等待前置引擎就绪")
-        threading.Thread(
-            target=self._run_bootstrap_pipeline,
-            args=(launch_deps,),
-            name="whale2-bootstrap",
-            daemon=True,
-        ).start()
+            self._message = "正在自动检查并唤醒后台内核…"
+            self._set_step("whale", "pending", "等待前置内核就绪")
+            self._bootstrap_thread = threading.Thread(
+                target=self._run_bootstrap_pipeline,
+                args=(launch_deps,),
+                name="whale2-bootstrap",
+                daemon=True,
+            )
+            self._bootstrap_thread.start()
         return {"ok": True, "status": "bootstrapping"}
 
     def _run_bootstrap_pipeline(self, launch_deps: bool) -> None:
         try:
             if launch_deps:
                 with self._lock:
-                    self._message = "① 正在检查 magpie 本地代理…"
+                    self._message = "① 正在检查模型接口…"
                 magpie_ok = self.ensure_magpie()
                 if self._cancel_bootstrap.is_set() or self._shutdown_event.is_set():
                     return
                 if not magpie_ok:
-                    self._record_log("[launcher] magpie 暂未在线，继续检查 LLBot（稍后可自动连通）")
+                    self._record_log("[launcher] 本地代理暂未在线，继续检查无头 QQ 内核（稍后可自动连通）")
 
                 with self._lock:
-                    self._message = "② 正在检查并拉起 LLBot 协议端…"
+                    self._message = "② 正在静默唤醒无头 QQ 内核…"
                 llbot_ok = self.ensure_llbot()
                 if self._cancel_bootstrap.is_set() or self._shutdown_event.is_set():
                     return
                 if not llbot_ok:
                     with self._lock:
                         self._phase = "waiting_llbot_login"
-                        self._message = "LLBot 正在启动或等待 QQ 扫码登录，登录成功后将自动唤醒鲸鲸"
-                        self._set_step("llbot", "waiting_login", "等待 QQ 扫码或握手…")
+                        self._message = "请在下方完成 QQ 扫码或一键快捷登录，上线后将自动唤醒鲸鲸"
+                        self._set_step("llbot", "waiting_login", "等待 QQ 扫码或快捷登录…")
                     self._record_log(
-                        "[launcher] LLBot 3001 端口暂未就绪，已进入自动守候；"
-                        "如需扫码请点击界面右上「打开 LLBot 登录页」"
+                        "[launcher] 等待 QQ 登录上线（可直接在鲸鲸窗口内扫码或点一键快捷登录）"
                     )
                     while not self._cancel_bootstrap.is_set() and not self._shutdown_event.is_set():
                         if self._probe(self.llbot_host, self.llbot_port):
                             self._set_step("llbot", "ready", f"已连接 ({self.llbot_port})")
-                            self._record_log("[launcher] 检测到 LLBot 已上线，继续自动启动鲸鲸…")
+                            self._record_log("[launcher] 检测到 QQ 通道已上线，继续自动启动鲸鲸…")
                             break
                         time.sleep(min(2.0, self._poll_interval * 2))
                     if self._cancel_bootstrap.is_set() or self._shutdown_event.is_set():
@@ -576,7 +796,8 @@ class DesktopSupervisor:
 
             with self._lock:
                 self._message = "③ 正在唤醒鲸鲸 2.0 大脑…"
-            self.start_whale_process()
+            if not self._cancel_bootstrap.is_set() and not self._shutdown_event.is_set():
+                self.start_whale_process()
         finally:
             with self._lock:
                 self._bootstrap_active = False
@@ -586,7 +807,7 @@ class DesktopSupervisor:
         return target if target.is_absolute() else (self.repo_root / target)
 
     def get_settings_payload(self) -> dict[str, Any]:
-        return read_safe_settings(self.repo_root / ".env", self._workspace_dir())
+        return read_safe_settings(self.repo_root / ".env", self._workspace_dir(), fallback=self.settings)
 
     def update_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
         restart_if_running = bool(payload.get("restart_if_running", False))
@@ -595,9 +816,8 @@ class DesktopSupervisor:
         if res["changed"]:
             self._record_log(f"[launcher] 已保存配置项：{', '.join(res['changed'])}")
         restarted = False
-        if restart_if_running and self.is_whale_running():
-            self.restart_whale()
-            restarted = True
+        if restart_if_running:
+            restarted = self.restart_whale()["ok"]
         res["restarted"] = restarted
         res["settings"] = self.get_settings_payload()
         return res
@@ -630,11 +850,13 @@ class DesktopSupervisor:
         self._reload_settings_paths()
         if self._probe(self.llbot_webui_host, self.llbot_webui_port):
             self._open_url(self.settings.llbot_webui_url)
-            self._record_log(f"[launcher] 已打开 LLBot 管理页：{self.settings.llbot_webui_url}")
+            self._record_log(f"[launcher] 已打开 LLBot 高级管理页：{self.settings.llbot_webui_url}")
             return {"ok": True, "opened": "webui", "url": self.settings.llbot_webui_url}
         exe = self._llbot_exe()
         if exe is not None and exe.exists():
-            self._launch_llbot(exe)
+            headless = self._spawn_llbot_headless_or_fallback(exe)
+            if headless:
+                return {"ok": True, "opened": "headless", "path": str(exe)}
             self._record_log(f"[launcher] 已拉起 LLBot：{exe}")
             return {"ok": True, "opened": "exe", "path": str(exe)}
         raise FileNotFoundError("未配置 LLBot 路径或找不到可执行文件，请在「基础设置」填写 WHALE2_LLBOT_EXE_PATH")
@@ -656,10 +878,11 @@ class DesktopSupervisor:
             return None
 
     def request_shutdown(self) -> dict[str, Any]:
-        """彻底退出鲸鲸一体化应用（选项 A：只关闭鲸鲸子进程与宿主，保留 magpie 与 LLBot）。"""
+        """彻底退出鲸鲸一体化应用；若无头 QQ 内核由鲸鲸亲自拉起则一并回收。"""
         self._shutdown_event.set()
         self.stop_whale()
+        self.stop_managed_llbot()
         cb = self._on_shutdown
         if cb is not None:
             threading.Thread(target=cb, name="whale2-shutdown-cb", daemon=True).start()
-        return {"ok": True, "message": "正在彻底退出鲸鲸（保留 magpie 与 LLBot）"}
+        return {"ok": True, "message": "正在退出鲸鲸"}
