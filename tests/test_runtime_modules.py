@@ -108,7 +108,7 @@ async def test_media_enricher_priority_and_peer_skip() -> None:
 async def test_owner_command_router_standalone_whitelist_and_commands(tmp_path: Path) -> None:
     l0 = L0Store(":memory:")
     ws = MemoryWorkspace(tmp_path)
-    settings = Settings(owner_ids="10002", shadow_log_path=tmp_path / "shadow.jsonl")
+    settings = Settings(_env_file=None, owner_ids="10002", shadow_log_path=tmp_path / "shadow.jsonl")
     ctx = GroupContext(settings, l0, workspace=ws)
     ch = _FakeChannel()
     sleep_calls = 0
@@ -210,7 +210,7 @@ async def test_background_scheduler_manual_sleep_and_checkin(tmp_path: Path) -> 
     l0 = L0Store(":memory:")
     now_ms = int(time.time() * 1000)
     l0.append_many([ChatMessage("m1", now_ms + 500, "u1", "阿哲", "今晚打游戏", False)])
-    settings = Settings(shadow_log_path=tmp_path / "shadow.jsonl", snapshots_dir=tmp_path / "snaps")
+    settings = Settings(_env_file=None, shadow_log_path=tmp_path / "shadow.jsonl", snapshots_dir=tmp_path / "snaps")
     ws = MemoryWorkspace(tmp_path / "ws")
     ws.root.mkdir(parents=True, exist_ok=True)
     (ws.root / "SOUL.md").write_text("# SOUL\n", encoding="utf-8")

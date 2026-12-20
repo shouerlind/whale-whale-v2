@@ -96,13 +96,13 @@ def test_add_case_from_shadow_log_anonymizes_nicknames_and_qq_numbers(tmp_path: 
 
 
 async def test_offline_regression_runner_reports_pass_and_failure_clearly() -> None:
-    # 1. 内置 7 大脱敏种子集全部离线通过
+    # 1. 内置脱敏种子集全部离线通过
     seeds = builtin_seed_cases()
-    assert len(seeds) == 7
+    assert len(seeds) == 11
     summary = await run_regression(seeds, live=False)
     assert summary.mode == "offline"
-    assert summary.total == 7
-    assert summary.passed == 7
+    assert summary.total == len(seeds)
+    assert summary.passed == len(seeds)
     assert summary.failed == 0
     assert summary.pass_rate == 100.0
 

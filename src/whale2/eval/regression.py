@@ -72,6 +72,7 @@ class RegressionCase(BaseModel):
     addressed: bool = False
     is_cold_chat: bool = False
     expected_action: str | list[str] = "reply"
+    expected_reply_to: str | None = None
     must_not_contain: list[str] = Field(default_factory=list)
     must_contain: list[str] = Field(default_factory=list)
     mock_lookup: dict[str, str] = Field(default_factory=dict)
@@ -627,6 +628,40 @@ def builtin_seed_cases() -> list[RegressionCase]:
             ],
             check_kind="life_isolation",
         ),
+        RegressionCase(
+            case_id="seed_parallel_mention", category="thread_focus",
+            description="被点名后别人换话题，仍然对准提问者并隔离近况",
+            window_messages=[
+                WindowMessage(msg_id="call", ts_ms=base_ms, user_id="a", nickname="甲", text="@鲸鲸 又掉段了，损我两句"),
+                WindowMessage(msg_id="other", ts_ms=base_ms+1000, user_id="b", nickname="乙", text="小丙在干嘛"),
+            ],
+            addressed=True, expected_reply_to="call", check_kind="life_isolation",
+            offline_mock_responses=[json.dumps({"action": "reply"}), "电梯里怎么只有下行键"],
+        ),
+        RegressionCase(
+            case_id="seed_stop", category="timing", description="群友明确要求别回，直接收声",
+            window_messages=[WindowMessage(msg_id="stop", ts_ms=base_ms, user_id="a", nickname="甲", text="@鲸鲸 别回了")],
+            addressed=True, expected_action="ignore",
+            offline_mock_responses=[json.dumps({"action": "reply"}), "我还想说"],
+        ),
+        RegressionCase(
+            case_id="seed_brief_echo", category="repeat", description="短口癖只改标点也算复读",
+            window_messages=[
+                WindowMessage(msg_id="last", ts_ms=base_ms, user_id="bot", nickname="鲸鲸", text="绷不住！", is_self=True),
+                WindowMessage(msg_id="new", ts_ms=base_ms+2000, user_id="b", nickname="乙", text="又掉段了"),
+            ],
+            expected_action="ignore", offline_mock_responses=[json.dumps({"action": "reply"}), "绷不住。"],
+        ),
+        RegressionCase(
+            case_id="seed_unknown_local_term", category="no_repeat_asking",
+            description="查不到群内词义时挡住追问",
+            window_messages=[WindowMessage(msg_id="word", ts_ms=base_ms, user_id="a", nickname="甲", text="今天又是蓝莓登梯日")],
+            expected_action=["ignore", "reply"], must_not_contain=["什么意思", "什么梗"],
+            offline_mock_responses=[
+                json.dumps({"action": "lookup", "lookup_query": "蓝莓登梯", "prefer_history": True}),
+                json.dumps({"action": "reply"}), "蓝莓登梯是什么意思？",
+            ],
+        ),
     ]
 
 
@@ -654,6 +689,7 @@ def evaluate_case_output(
     *,
     action: str,
     reply: str | None,
+    reply_to: str | None = None,
 ) -> list[str]:
     """统一断言校验：检查动作匹配、禁词约束、必含词约束。"""
     failures: list[str] = []
@@ -665,6 +701,8 @@ def evaluate_case_output(
     reply_text = (reply or "").strip()
     if act == "reply" and not reply_text:
         failures.append("动作为 reply 但未生成任何回复文本")
+    if case.expected_reply_to and case.expected_reply_to != reply_to:
+        failures.append(f"应引用 {case.expected_reply_to}，实际引用 {reply_to}")
 
     lowered_reply = reply_text.lower()
     for bad in case.must_not_contain:
@@ -930,7 +968,7 @@ async def _run_single_offline_case(case: RegressionCase) -> CaseEvalResult:
             addressed_to_self=case.addressed,
             is_cold_chat=case.is_cold_chat,
         )
-        failures = evaluate_case_output(case, action=res.decision.action.value, reply=res.reply)
+        failures = evaluate_case_output(case, action=res.decision.action.value, reply=res.reply, reply_to=res.reply_to_msg_id)
 
         if case.check_kind == "date_prompt":
             cst_marker = format_cst_now()[:11]  # YYYY年MM月DD日
@@ -1013,7 +1051,7 @@ async def _run_single_live_case(
             is_cold_chat=case.is_cold_chat,
         )
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
-        failures = evaluate_case_output(case, action=res.decision.action.value, reply=res.reply)
+        failures = evaluate_case_output(case, action=res.decision.action.value, reply=res.reply, reply_to=res.reply_to_msg_id)
         return CaseEvalResult(
             case_id=case.case_id,
             category=case.category,
@@ -1112,7 +1150,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--category", type=str, default=None, help="仅运行指定类别，或指定入卷类别")
     args = parser.parse_args(argv)
 
-    settings = load_settings()
+    settings = load_settings() if args.live or args.add_from_log else Settings(_env_file=None)
     cases_path = args.cases_path or (settings.eval_output_dir / "regression_cases.json")
 
     if args.add_from_log:

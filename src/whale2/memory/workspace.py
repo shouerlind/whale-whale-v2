@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import re
+import sys
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterable
 
 _CST = timezone(timedelta(hours=8))
+_PENDING_JARGON = "（来源：单人用例，待印证）"
 _JARGON_LINE_RE = re.compile(r"^\s*-\s+\*\*(.+?)\*\*\s*[：:]\s*(.+)$")
 _SAFE_ID_RE = re.compile(r"[^a-zA-Z0-9_\-]")
 _DAILY_FILE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\.md$")
@@ -84,11 +86,8 @@ class MemoryWorkspace:
 
     def ensure_initialized(self, template_dir: Path | str | None = None) -> list[str]:
         """首次启动时从通用模板目录初始化缺失的 SOUL/GROUP/JARGON，绝不覆盖用户已有记忆。"""
-        src = (
-            Path(template_dir)
-            if template_dir is not None
-            else Path(__file__).resolve().parents[3] / "templates" / "workspace"
-        )
+        base = Path(sys._MEIPASS) if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[3]
+        src = Path(template_dir) if template_dir is not None else base / "templates" / "workspace"
         if not src.is_dir():
             return []
         self.root.mkdir(parents=True, exist_ok=True)
@@ -117,12 +116,12 @@ class MemoryWorkspace:
     def update_group_vibe(self, content: str) -> None:
         (self.root / "GROUP.md").write_text(content.strip() + "\n", encoding="utf-8")
 
-    def load_jargon(self) -> dict[str, str]:
+    def load_jargon(self, *, confirmed_only: bool = False) -> dict[str, str]:
         text = self._read_text(self.root / "JARGON.md")
         entries: dict[str, str] = {}
         for line in text.splitlines():
             m = _JARGON_LINE_RE.match(line)
-            if not m:
+            if not m or (confirmed_only and line.endswith(_PENDING_JARGON)):
                 continue
             raw_terms = m.group(1)
             meaning = m.group(2).strip()
@@ -132,18 +131,23 @@ class MemoryWorkspace:
                     entries[term.lower()] = f"{raw_terms.strip()}：{meaning}"
         return entries
 
-    def match_jargon_in_text(self, text: str, max_items: int = 6) -> list[str]:
-        """从最近上下文中命中词典里的黑话，避免整本词典撑爆提示词。"""
-        lowered = text.lower()
-        seen: set[str] = set()
-        hits: list[str] = []
-        for key, desc in self.load_jargon().items():
-            if _jargon_key_matches(key, lowered) and desc not in seen:
-                seen.add(desc)
-                hits.append(desc)
-                if len(hits) >= max_items:
-                    break
+    def jargon_matches(self, text: str, max_items: int = 6) -> dict[str, str]:
+        """只匹配对话正文，优先最近出现的词，别名合并。"""
+        lowered = re.sub(r"https?://\S+", "", text.lower())
+        matches: list[tuple[int, str, str]] = []
+        for key, desc in self.load_jargon(confirmed_only=True).items():
+            if key in lowered and _jargon_key_matches(key, lowered):
+                matches.append((lowered.rfind(key), key, desc))
+        hits: dict[str, str] = {}
+        for _, key, desc in sorted(matches, reverse=True):
+            if len(hits) >= max_items:
+                break
+            if desc not in hits.values():
+                hits[key] = desc
         return hits
+
+    def match_jargon_in_text(self, text: str, max_items: int = 6) -> list[str]:
+        return list(self.jargon_matches(text, max_items).values())
 
     def list_jargon_terms(self, *, max_terms: int = 150) -> list[str]:
         """返回 JARGON.md 中去重后的规范词条名列表（供夜间睡眠整理防重复，不再在 40 条处截断）。"""
@@ -152,7 +156,7 @@ class MemoryWorkspace:
         seen: set[str] = set()
         for line in text.splitlines():
             m = _JARGON_LINE_RE.match(line)
-            if not m:
+            if not m or line.endswith(_PENDING_JARGON):
                 continue
             raw_term = m.group(1).strip()
             key = raw_term.lower()
@@ -164,19 +168,29 @@ class MemoryWorkspace:
         return terms
 
     def upsert_jargon(self, term: str, meaning: str, source: str = "后台查梗") -> bool:
-        """向 JARGON.md 写入新词条；已存在则返回 False 避免重复。"""
+        """新词追加，未印证的单人用例在多人使用后可升级，人工词条优先。"""
         clean_term = term.strip()
         clean_meaning = meaning.strip().replace("\n", " ")
         if not clean_term or not clean_meaning:
-            return False
-        existing = self.load_jargon()
-        if clean_term.lower() in existing:
             return False
         jargon_path = self.root / "JARGON.md"
         if not jargon_path.exists():
             jargon_path.write_text("# JARGON · 群内黑话与新词词典\n\n", encoding="utf-8")
         line = f"- **{clean_term}**：{clean_meaning}（来源：{source}）\n"
+        if clean_term.lower() in self.load_jargon():
+            if not source.startswith("群内归纳，"):
+                return False
+            lines = jargon_path.read_text(encoding="utf-8").splitlines(keepends=True)
+            for i, old in enumerate(lines):
+                match = _JARGON_LINE_RE.match(old)
+                if match and match[1].strip().lower() == clean_term.lower() and old.rstrip().endswith(_PENDING_JARGON):
+                    lines[i] = line
+                    jargon_path.write_text("".join(lines), encoding="utf-8")
+                    return True
+            return False
         with jargon_path.open("a", encoding="utf-8") as f:
+            if jargon_path.stat().st_size and not jargon_path.read_bytes().endswith(b"\n"):
+                f.write("\n")
             f.write(line)
         return True
 
@@ -254,6 +268,17 @@ class MemoryWorkspace:
         if self.feedback_log_path.exists():
             self.feedback_log_path.write_text(
                 "# FEEDBACK_LOG · 群友原始反馈记录（待夜间自省消化）\n\n",
+                encoding="utf-8",
+            )
+
+    def consume_feedback(self, processed: list[str]) -> None:
+        """只移除送去整理的原始前缀。模型生成期间新收到的反馈留给下一轮。"""
+        current = self.read_pending_feedback()
+        if processed and current[:len(processed)] == processed:
+            remaining = current[len(processed):]
+            self.feedback_log_path.write_text(
+                "# FEEDBACK_LOG · 群友原始反馈记录（待夜间自省消化）\n\n"
+                + "".join(f"- {line}\n" for line in remaining),
                 encoding="utf-8",
             )
 
@@ -484,6 +509,14 @@ class MemoryWorkspace:
         ]
         files.sort(key=lambda p: p.name, reverse=True)
         return files[: max(0, max_days)]
+
+    def turn_daily(self, text: str, *, cold: bool) -> str:
+        """翻旧账才取相关摘要，普通接话不让昨天的热点反复抢话题。"""
+        if cold:
+            return self.render_recent_daily(days=2, max_items_per_day=3)
+        if not re.search(r"昨天|昨晚|昨儿|前天|上次|之前|前几天|记得|还记|当时|刚才说|那天|后来呢", text):
+            return ""
+        return "\n".join(self.search_daily(text, max_days=2, max_hits=3))
 
     def render_recent_daily(
         self,

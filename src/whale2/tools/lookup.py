@@ -10,8 +10,9 @@ from urllib.parse import quote
 
 import httpx
 
-from whale2.memory.store import L0Store
-from whale2.memory.workspace import MemoryWorkspace
+from whale2.legacy_db import ChatMessage
+from whale2.memory.store import L0Store, tokenize_for_fts
+from whale2.memory.workspace import MemoryWorkspace, _jargon_key_matches
 
 _TAG_RE = re.compile(r"<[^>]+>")
 _SPACE_RE = re.compile(r"\s+")
@@ -102,6 +103,7 @@ class LookupService:
         negative_ttl_seconds: float = 6 * 3600.0,
         clock: Callable[[], float] | None = None,
         http_transport: httpx.AsyncBaseTransport | None = None,
+        is_peer: Callable[[str, str], bool] | None = None,
     ) -> None:
         self.workspace = workspace
         self.l0_store = l0_store
@@ -110,7 +112,54 @@ class LookupService:
         self.negative_ttl_seconds = negative_ttl_seconds
         self._clock = clock or time.monotonic
         self._http_transport = http_transport
+        self._is_peer = is_peer
         self._negative_cache: dict[str, float] = {}
+
+    def _is_human(self, m: ChatMessage) -> bool:
+        return not m.is_self and not (self._is_peer and self._is_peer(m.nickname, m.user_id))
+
+    def _history(
+        self, term: str, before_ts_ms: int | None, *, exact_only: bool = False, speaker: str | None = None,
+    ) -> list[ChatMessage]:
+        """FTS 负责召回，再按完整词、双字覆盖率和发言人筛选，避免一个重合词就算命中。"""
+        if self.l0_store is None:
+            return []
+        tokens = set(tokenize_for_fts(term).split())
+        exact, related = [], []
+        seen: set[str] = set()
+        for hit in self.l0_store.search(term, before_ts_ms=before_ts_ms, user_id=speaker, limit=24):
+            m = hit.to_message()
+            if not self._is_human(m):
+                continue
+            body = f"{m.text} {m.media_summary or ''}".strip().lower()
+            if not body or body in seen:
+                continue
+            seen.add(body)
+            if _jargon_key_matches(term.lower(), body):
+                exact.append(m)
+            elif not exact_only and len(tokens) >= 3:
+                overlap = tokens.intersection(tokenize_for_fts(body).split())
+                if len(overlap) >= len(tokens) * 0.75:
+                    related.append(m)
+        return (exact or related)[:5]
+
+    def _exchange(self, msg: ChatMessage, before_ts_ms: int | None) -> str:
+        """优先保留群友明确引用的接话，拒绝把时间相邻的另一条话题拼进来。"""
+        line = f"{msg.time_str[:10]} {msg.rendered[:120]}"
+        if self.l0_store is not None:
+            for reply in self.l0_store.replies_to(msg.msg_id):
+                if before_ts_ms is not None and reply.ts_ms >= before_ts_ms:
+                    continue
+                if self._is_human(reply) and reply.user_id != msg.user_id:
+                    return f"{line} → {reply.rendered[:90]}"
+        return line
+
+    def group_example(self, term: str, *, before_ts_ms: int, speaker: str) -> str:
+        hits = self._history(term, before_ts_ms, exact_only=True)
+        if not hits:
+            return ""
+        best = max(hits, key=lambda m: (m.user_id == speaker, m.ts_ms))
+        return self._exchange(best, before_ts_ms)
 
     def _negative_hit(self, term: str) -> bool:
         key = term.lower()
@@ -131,21 +180,42 @@ class LookupService:
         *,
         before_ts_ms: int | None = None,
         prefer_history: bool = False,
+        speaker: str | None = None,
     ) -> LookupResult:
         term = query.strip()
         if _is_junk_lookup_query(term):
             return LookupResult(query=query, source="none", summary="", found=False)
 
         # 1. 本地黑话词典优先（含多词查询拆出的核心词）
-        if not prefer_history:
-            jargon = self.workspace.load_jargon()
-            for cand in _extract_web_candidates(term):
-                hit = jargon.get(cand.lower())
-                if hit:
-                    return LookupResult(query=cand, source="jargon", summary=hit, found=True)
+        if speaker:
+            prefer_history = True
+        jargon = {} if speaker else self.workspace.load_jargon(confirmed_only=True)
+        definition = None
+        for cand in _extract_web_candidates(term):
+            definition = jargon.get(cand.lower())
+            if definition:
+                if not prefer_history:
+                    return LookupResult(query=cand, source="jargon", summary=definition, found=True)
+                break
 
-        # 2. 外部新词/百科查询（prefer_history=False 且允许联网）：先尝试免费联网快查，
-        #    避免被 L0 里的普通闲聊截胡；联网未命中或处于负缓存期再退回本地大事记/L0 历史。
+        # 2. 群内记忆优先。仅有单人随口一提时，仍允许查询外部百科。
+        l0_hits = self._history(term, before_ts_ms, exact_only=not prefer_history, speaker=speaker)
+        daily_hits = [] if speaker else self.workspace.search_daily(term, max_days=14, max_hits=3)
+        local = []
+        if definition:
+            local.append(definition)
+        if daily_hits:
+            local.append("近期群聊大事记：\n" + "\n".join(daily_hits))
+        if l0_hits:
+            lines = [self._exchange(m, before_ts_ms) for m in sorted(l0_hits, key=lambda m: m.ts_ms)]
+            local.append("群里历史原话：\n" + "\n".join(lines))
+        source = "l0_history" if l0_hits else ("daily_log" if daily_hits else "jargon")
+        history = LookupResult(term, source, "\n\n".join(local), True) if local else None
+        shared_usage = len({m.user_id for m in l0_hits}) >= 2
+        if history and (prefer_history or shared_usage or daily_hits):
+            return history
+
+        # 3. 未知的外部词才查百科。明确翻群内历史的请求始终留在本地。
         if self.web_enabled and not prefer_history and not self._negative_hit(term):
             web_term = term
             web_summary: str | None = None
@@ -169,26 +239,8 @@ class LookupService:
                 )
             self._remember_negative(term)
 
-        # 3. 近期群聊大事记（DAILY/*.md）+ L0 群聊原话 FTS5 检索（翻老黄历 / 联网未果时的群内参考）
-        daily_hits = self.workspace.search_daily(term, max_days=14, max_hits=3)
-        l0_hits = (
-            self.l0_store.search(term, before_ts_ms=before_ts_ms, limit=5)
-            if self.l0_store is not None
-            else []
-        )
-        if l0_hits or daily_hits:
-            sections: list[str] = []
-            if daily_hits:
-                sections.append("近期群聊大事记：\n" + "\n".join(daily_hits))
-            if l0_hits:
-                lines = [h.to_message().rendered for h in l0_hits]
-                sections.append("群里历史原话：\n" + "\n".join(lines))
-            return LookupResult(
-                query=term,
-                source="l0_history" if l0_hits else "daily_log",
-                summary="\n\n".join(sections),
-                found=True,
-            )
+        if history:
+            return history
 
         if self.web_enabled and not prefer_history and self._negative_hit(term):
             return LookupResult(

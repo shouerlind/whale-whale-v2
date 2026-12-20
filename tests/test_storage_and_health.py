@@ -274,6 +274,7 @@ async def test_runtime_auto_snapshots_before_sleep_and_alerts_owner_on_failures(
     l0.append_many([ChatMessage("m_old", now_ms + 100, "u1", "阿哲", "今天聊什么", False)])
 
     settings = Settings(
+        _env_file=None,
         shadow_mode=True,
         owner_ids="10002",
         shadow_log_path=tmp_path / "shadow.jsonl",

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 
+from whale2.brain.conversation import STYLE_GUIDE
 from whale2.brain.planner import format_cst_now, format_partitioned_chat
 from whale2.legacy_db import ChatMessage
 from whale2.llm import LLMClient
@@ -61,6 +62,11 @@ def is_repetitive_reply(
     发群前确定性物理刹车（借鉴 Horon「门禁优于软叮嘱」）：
     基于中英混合 bigram/词集重合率拦截原地车轱辘复读，避免连续几句反复念同一旧梗。
     """
+    normalized = re.sub(r"[\W_]+", "", candidate.casefold())
+    if len(normalized) >= 2 and any(
+        re.sub(r"[\W_]+", "", prev.casefold()) == normalized for prev in recent_self_texts
+    ):
+        return True
     cand_tokens = set(tokenize_for_fts(candidate or "", max_tokens=48).split())
     if len(cand_tokens) < 3:
         return False
@@ -99,9 +105,10 @@ class Replyer:
         return (
             f"{self.workspace.soul}\n\n"
             f"{self.workspace.group_vibe}\n\n"
+            f"{STYLE_GUIDE}\n\n"
             "## 输出要求\n"
             "- 直接输出你要发到群里的那一句话，不要解释，不要加引号，不要加角色名前缀，不要写「（正在上课）」之类的括号动作。\n"
-            "- 默认 6 到 22 字为佳，自然顺着群友的话接，不要整句照抄群友原话当开头，也不要自称「上课睡着」或生硬转移到自己身上。"
+            "- 长短跟着当场节奏，能用三个字就别凑字数，走心时可以多说半句。不要整句照抄原话或生硬转移到自己身上。"
         ).strip()
 
     async def generate(
@@ -112,16 +119,19 @@ class Replyer:
         lookup_context: str | None = None,
         life_hint: str | None = None,
         reply_to_target: str | None = None,
+        target: ChatMessage | None = None,
+        social_context: str | None = None,
         voice_requested: bool = False,
         is_cold_chat: bool = False,
     ) -> tuple[str, int]:
-        window = recent_messages[-30:]
-        partitioned_chat = format_partitioned_chat(window, numbered=False)
+        window = recent_messages[-25:]
+        partitioned_chat = format_partitioned_chat(window)
         active_uids = [m.user_id for m in reversed(window) if not m.is_self]
+        if target is not None and not target.is_self:
+            active_uids.insert(0, target.user_id)
         people_cards = self.workspace.render_active_people(active_uids, max_people=5)
-        jargon_hits = self.workspace.match_jargon_in_text(partitioned_chat)
         habits_text = self.workspace.render_habits()
-        recent_daily = self.workspace.render_recent_daily(days=2, max_items_per_day=5)
+        recent_daily = self.workspace.turn_daily((target or window[-1]).text, cold=is_cold_chat)
 
         user_parts: list[str] = [f"[当前北京时间] {format_cst_now()}"]
         if people_cards:
@@ -132,8 +142,11 @@ class Replyer:
             user_parts.append(
                 f"[近两日群聊大事记（仅供跨天记事参考，没人提时绝不生硬搬出来）]\n{recent_daily}"
             )
-        if jargon_hits:
-            user_parts.append("[群内黑话参考]\n" + "\n".join(f"- {j}" for j in jargon_hits))
+        if social_context is None:
+            hits = self.workspace.match_jargon_in_text(window[-1].text)
+            social_context = "\n".join(hits)
+        if social_context:
+            user_parts.append(social_context)
         if lookup_context:
             user_parts.append(f"[你刚默默查到的背景，自然融入别显摆查过资料]\n{lookup_context}")
         if life_hint:
@@ -141,7 +154,7 @@ class Replyer:
         if reply_to_target and not is_cold_chat:
             user_parts.append(
                 f"[本次精准引用目标]\n{reply_to_target}\n"
-                "（系统会在 QQ 上直接引用上面这条消息发送，请紧扣这条消息自然回应，不要串台去接另一条话题，也不要整句照抄它的开头。）"
+                "请让大家一眼听出你在接这件事，不要串台或照抄原话。"
             )
         if voice_requested:
             user_parts.append(
@@ -172,8 +185,4 @@ class Replyer:
             disable_thinking=self.disable_thinking,
             json_mode=False,
         )
-        cleaned = sanitize_reply(resp.content)
-        if cleaned and not is_cold_chat:
-            recent_refs = [m.text for m in window[-4:] if not m.is_self and (m.text or "").strip()]
-            cleaned = strip_echoed_prefix(cleaned, recent_refs)
-        return cleaned, resp.latency_ms
+        return sanitize_reply(resp.content), resp.latency_ms

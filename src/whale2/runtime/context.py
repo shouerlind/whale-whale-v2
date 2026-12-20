@@ -119,8 +119,8 @@ class GroupContext:
             min_gap_seconds=settings.min_gap_seconds,
         )
         self.peer_guard = PeerBotGuard(
-            settings.peer_bot_names,
-            peer_bot_ids=settings.peer_bot_ids,
+            settings.peer_bot_names | settings.silent_peer_bot_names,
+            peer_bot_ids=settings.peer_bot_ids | settings.silent_peer_bot_ids,
         )
         self.log_writer = DailyShadowLogWriter(
             settings.shadow_log_path,
@@ -166,16 +166,32 @@ class GroupContext:
         self.ensure_sleep_cursor()
         self.restore_state()
 
+    def _quoted(self, msg: IncomingMessage) -> ChatMessage | None:
+        if not msg.reply_to:
+            return None
+        recent = next((m for m in reversed(self.recent) if m.msg_id == msg.reply_to), None)
+        return recent or self.l0_store.by_id(msg.reply_to)
+
     def is_addressed_to_self(self, msg: IncomingMessage) -> bool:
-        if self.self_id in msg.mentions:
+        quoted = self._quoted(msg)
+        return self._addressed(msg, quoted)
+
+    def pending_window(self, pending: ChatMessage | None) -> list[ChatMessage]:
+        """打字途中收到的点名可能排在发送回执之前，仍应交给下一轮处理。"""
+        window = list(self.recent)
+        if pending and pending.addressed_to_self and window and window[-1].is_self and pending in window:
+            return window[:window.index(pending) + 1]
+        return window
+
+    def _addressed(self, msg: IncomingMessage, quoted: ChatMessage | None) -> bool:
+        if self.self_id in msg.mentions or (quoted and quoted.is_self):
             return True
-        if self.self_name and self.self_name in msg.text:
-            return True
-        if msg.reply_to:
-            for prev in reversed(self.recent):
-                if prev.msg_id == msg.reply_to and prev.is_self:
-                    return True
-        return False
+        if msg.mentions or msg.reply_to:
+            return False
+        if not self.self_name:
+            return False
+        name = re.escape(self.self_name)
+        return bool(re.search(rf"(?:^|[@，,。！!？?\s]){name}|{name}[，,。！!？?~～\s]*$", msg.text))
 
     def build_chat_message(
         self,
@@ -184,13 +200,12 @@ class GroupContext:
         media_summary: str | None,
     ) -> tuple[ChatMessage, bool]:
         """标准化入站消息文本（补齐 @鲸鲸 / [回复鲸鲸] 显式标记）并判断是否为直接找鲸鲸。"""
-        addressed = self.is_addressed_to_self(inc)
+        quoted = self._quoted(inc)
+        addressed = self._addressed(inc, quoted)
         display_text = inc.text
         if self.self_id in inc.mentions and f"@{self.self_name}" not in display_text:
             display_text = f"@{self.self_name} {display_text}".strip()
-        elif inc.reply_to and any(
-            prev.msg_id == inc.reply_to and prev.is_self for prev in reversed(self.recent)
-        ):
+        elif quoted and quoted.is_self:
             display_text = f"[回复鲸鲸] {display_text}".strip()
         msg = ChatMessage(
             msg_id=inc.msg_id,
@@ -201,6 +216,8 @@ class GroupContext:
             is_self=inc.is_self,
             reply_to=inc.reply_to,
             media_summary=media_summary,
+            addressed_to_self=addressed,
+            directed_elsewhere=bool(inc.mentions or inc.reply_to) and not addressed,
         )
         return msg, addressed
 
@@ -208,16 +225,9 @@ class GroupContext:
         """命中对鲸鲸的纠偏/教导/紧邻吐槽原话时，0 延迟写入 FEEDBACK_LOG.md 留待夜间自省。"""
         if self.workspace is None:
             return
-        quoted_self: ChatMessage | None = None
-        replied_to_other = False
-        if inc.reply_to:
-            for prev in reversed(self.recent):
-                if prev.msg_id == inc.reply_to:
-                    if prev.is_self:
-                        quoted_self = prev
-                    else:
-                        replied_to_other = True
-                    break
+        quoted = self._quoted(inc)
+        quoted_self = quoted if quoted and quoted.is_self else None
+        replied_to_other = bool(inc.reply_to and not quoted_self)
 
         recent_self = next(
             (

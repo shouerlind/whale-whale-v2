@@ -315,6 +315,8 @@ class OneBot11Client:
                             payload = json.loads(raw_frame)
                         except json.JSONDecodeError:
                             continue
+                        if not isinstance(payload, dict):
+                            continue
                         # 先处理动作回包：带 echo 的帧唤醒对应 Future，绝不当作消息事件
                         echo = payload.get("echo")
                         if echo is not None:
@@ -340,6 +342,10 @@ class OneBot11Client:
                         if self._deduper.seen_or_add(dedup_key):
                             continue
                         yield msg
+                    self._ws = None
+                    self._fail_pending_calls("OneBot 11 disconnected")
+                    if not self._closed:
+                        await asyncio.sleep(backoffs[0])
             except asyncio.CancelledError:
                 self._fail_pending_calls("OneBot 11 event loop cancelled")
                 break
@@ -422,15 +428,18 @@ class OneBot11Client:
         return " / ".join(parts)[:160]
 
     @staticmethod
-    def _assert_send_ok(resp: dict[str, Any] | None, *, kind: str) -> str:
+    def _assert_send_ok(resp: dict[str, Any] | None, *, kind: str) -> str | None:
         if resp is None:
             raise RuntimeError(f"{kind}发送等待协议端回包超时")
         retcode = resp.get("retcode")
         status = str(resp.get("status") or "").lower()
-        if status == "failed" or (retcode is not None and retcode != 0):
+        if status == "failed" or retcode != 0:
             wording = resp.get("wording") or resp.get("msg") or resp
             raise RuntimeError(f"协议端拒绝{kind}发送(retcode={retcode}): {wording}")
-        return str(resp.get("echo") or "ok")
+        # echo 只标识请求。只有平台返回的 message_id 能被后续群友引用。
+        data = resp.get("data")
+        msg_id = data.get("message_id") if isinstance(data, dict) else None
+        return str(msg_id).strip() if msg_id is not None else None
 
     async def get_online_status(self, *, timeout: float = 4.0) -> tuple[bool | None, str | None]:
         """主动探测 OneBot 11 get_status，识别「端口通但 QQ 已掉线(online=false)」的假绿灯。"""

@@ -4,12 +4,12 @@ import argparse
 import json
 import math
 import re
-import sqlite3
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from whale2.config import load_settings
+from whale2.memory.store import count_l0_file
 from whale2.runtime.storage import iter_shadow_log_files
 
 CST = timezone(timedelta(hours=8))
@@ -90,22 +90,6 @@ def _count_habits(path: Path) -> int:
         for line in path.read_text(encoding="utf-8", errors="replace").splitlines()
         if line.startswith("- ") and line[2:].strip()
     )
-
-
-def _count_l0(path: Path) -> int:
-    if not path.exists():
-        return 0
-    try:
-        con = sqlite3.connect(f"file:{path.resolve().as_posix()}?mode=ro", uri=True)
-    except sqlite3.Error:
-        return 0
-    try:
-        row = con.execute("SELECT COUNT(*) FROM l0_messages").fetchone()
-        return int(row[0]) if row else 0
-    except sqlite3.Error:
-        return 0
-    finally:
-        con.close()
 
 
 def compute_stats(
@@ -235,7 +219,7 @@ def compute_stats(
         "people_count": _count_people_cards(workspace / "PEOPLE"),
         "daily_count": _count_daily_logs(workspace / "DAILY"),
         "habits_count": _count_habits(workspace / "HABITS.md"),
-        "l0_total": _count_l0(Path(l0_db_path)),
+        "l0_total": count_l0_file(Path(l0_db_path)),
     }
 
 

@@ -436,6 +436,7 @@ async def test_live_reply_uses_precise_quote_frame(tmp_path: Path) -> None:
         port = server.sockets[0].getsockname()[1]
         ws_url = f"ws://127.0.0.1:{port}"
         settings = Settings(
+            _env_file=None,
             onebot_ws_url=ws_url,
             shadow_mode=False,
             shadow_log_path=tmp_path / "quote.jsonl",
@@ -474,6 +475,7 @@ async def test_proactive_cold_chat_obeys_gate_and_shadow(tmp_path: Path) -> None
         return store
 
     settings = Settings(
+        _env_file=None,
         shadow_mode=True,
         shadow_log_path=tmp_path / "cold.jsonl",
         proactive_enabled=True,
@@ -623,6 +625,7 @@ async def test_client_events_pass_private_but_filter_other_groups() -> None:
 
 async def test_owner_private_commands_whitelist_mute_and_status(tmp_path: Path) -> None:
     settings = Settings(
+        _env_file=None,
         shadow_mode=False,
         shadow_log_path=tmp_path / "owner.jsonl",
         owner_ids="10002",
@@ -803,6 +806,7 @@ async def test_e2e_fake_onebot_ws_shadow_and_live_modes(tmp_path: Path) -> None:
         # 1) 验证影子模式：防抖合并后只触发大脑 1 次，写 shadow_log.jsonl，但绝不外发 WS 动作
         shadow_log = tmp_path / "shadow.jsonl"
         settings_shadow = Settings(
+            _env_file=None,
             onebot_ws_url=ws_url,
             shadow_mode=True,
             shadow_log_path=shadow_log,
@@ -837,6 +841,7 @@ async def test_e2e_fake_onebot_ws_shadow_and_live_modes(tmp_path: Path) -> None:
         # 2) 验证 LIVE 模式：真正经 WebSocket 发出 send_group_msg
         ready.clear()
         settings_live = Settings(
+            _env_file=None,
             onebot_ws_url=ws_url,
             shadow_mode=False,
             shadow_log_path=tmp_path / "live.jsonl",
@@ -922,7 +927,7 @@ def test_parse_onebot_event_json_card_and_mface() -> None:
 
 
 async def test_card_summary_enters_media_summary_and_peer_skips(tmp_path: Path) -> None:
-    settings = Settings(shadow_log_path=tmp_path / "shadow.jsonl", vision_enabled=False)
+    settings = Settings(_env_file=None, shadow_log_path=tmp_path / "shadow.jsonl", vision_enabled=False)
     l0 = L0Store(":memory:")
     runtime = WhaleRuntime(settings, NullChannel(), ScriptedBrain(), l0)
     try:
@@ -1011,7 +1016,7 @@ async def test_manual_sleep_uses_l0_cursor_after_restart(tmp_path: Path) -> None
         ]
     )
     sleeper = RecordingSleeper()
-    settings = Settings(shadow_log_path=tmp_path / "shadow.jsonl", vision_enabled=False)
+    settings = Settings(_env_file=None, shadow_log_path=tmp_path / "shadow.jsonl", vision_enabled=False)
     runtime = WhaleRuntime(settings, None, None, store, sleeper=sleeper)  # type: ignore[arg-type]
     try:
         first = await runtime._run_manual_sleep()
@@ -1033,7 +1038,7 @@ async def test_first_sleep_cursor_init_skips_imported_history(tmp_path: Path) ->
         [ChatMessage(f"legacy{i}", 1000 + i, "u0", "旧人", f"远古消息{i}", False) for i in range(8)]
     )
     sleeper = RecordingSleeper()
-    settings = Settings(shadow_log_path=tmp_path / "shadow.jsonl", vision_enabled=False)
+    settings = Settings(_env_file=None, shadow_log_path=tmp_path / "shadow.jsonl", vision_enabled=False)
     runtime = WhaleRuntime(settings, None, None, store, sleeper=sleeper)  # type: ignore[arg-type]
     try:
         cursor = store.get_kv("last_sleep_ts_ms")
@@ -1056,7 +1061,7 @@ async def test_sleep_catchup_after_long_gap_and_failure_keeps_cursor(tmp_path: P
             ChatMessage("m2", cursor_ms + 120_000, "u2", "小明", "昨晚错过的消息二", False),
         ]
     )
-    settings = Settings(shadow_log_path=tmp_path / "shadow.jsonl", vision_enabled=False)
+    settings = Settings(_env_file=None, shadow_log_path=tmp_path / "shadow.jsonl", vision_enabled=False)
     sleeper = RecordingSleeper()
     runtime = WhaleRuntime(settings, None, None, store, sleeper=sleeper)  # type: ignore[arg-type]
     try:
@@ -1134,6 +1139,7 @@ def test_rate_fuse_separates_passive_mentions_and_protects_evening_period() -> N
 async def test_in_flight_delivery_is_never_cancelled_by_new_messages(tmp_path: Path) -> None:
     """复现并根治根因一：新消息到达时，绝不能拦腰取消正在打字/外发中的上一轮回复。"""
     settings = Settings(
+        _env_file=None,
         shadow_mode=False,
         shadow_log_path=tmp_path / "inflight.jsonl",
         debounce_seconds=0.05,
@@ -1194,6 +1200,7 @@ async def test_wait_recheck_stays_silent_when_no_new_message_arrives(tmp_path: P
             )
 
     settings = Settings(
+        _env_file=None,
         shadow_mode=True,
         shadow_log_path=tmp_path / "wait.jsonl",
         debounce_seconds=30.0,
@@ -1221,6 +1228,7 @@ async def test_wait_recheck_stays_silent_when_no_new_message_arrives(tmp_path: P
 
 async def test_owner_zero_memorization_menu_numbers_and_chinese(tmp_path: Path) -> None:
     settings = Settings(
+        _env_file=None,
         shadow_mode=False,
         shadow_log_path=tmp_path / "menu.jsonl",
         owner_ids="10002",
@@ -1517,6 +1525,7 @@ async def test_flush_skips_self_last_message_and_voice_failure_falls_back_to_tex
             return p
 
     settings = Settings(
+        _env_file=None,
         shadow_mode=False,
         shadow_log_path=tmp_path / "voice_fb.jsonl",
         debounce_seconds=30.0,

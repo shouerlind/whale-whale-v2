@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
-from whale2.brain.planner import PlanAction, PlanDecision, Planner
-from whale2.brain.replyer import Replyer, is_repetitive_reply
+from whale2.brain.conversation import focus_message, group_context, quiet_reason
+from whale2.brain.planner import PlanAction, PlanDecision, Planner, history_cutoff, lookup_speaker
+from whale2.brain.replyer import Replyer, is_repetitive_reply, strip_echoed_prefix
 from whale2.legacy_db import ChatMessage
 from whale2.memory.life import LifeController
 from whale2.tools.lookup import LookupResult, LookupService
@@ -61,6 +63,44 @@ class AgentTurnResult:
     reply_to_msg_id: str | None = None  # 需要精准引用时，映射回的真实群消息 id
 
 
+def resolve_target(
+    window: list[ChatMessage], decision: PlanDecision, *, addressed: bool, cold: bool,
+) -> ChatMessage:
+    if addressed and not cold and decision.action == PlanAction.REPLY:
+        target = focus_message(window, True)
+        decision.reply_to_index = window.index(target) + 1 if target is not window[-1] else None
+        return target
+    return _resolve_quote_target(window, decision.reply_to_index, is_cold_chat=cold) or window[-1]
+
+
+def guard_reply(
+    result: AgentTurnResult, window: list[ChatMessage], *, addressed: bool, cold: bool,
+) -> AgentTurnResult:
+    """在两种生成模式下执行同一套去照抄、防复读、查不到不追问规则。"""
+    if result.decision.action != PlanAction.REPLY:
+        return result
+    target = next((m for m in window if m.msg_id == result.reply_to_msg_id), window[-1])
+    reply = result.reply or ""
+    if not cold:
+        refs = [m.text for m in [target, *window[-4:]] if not m.is_self]
+        reply = strip_echoed_prefix(reply, refs)
+    recent = [m.text for m in window if m.is_self and 0 <= window[-1].ts_ms - m.ts_ms <= 900_000][-3:]
+    if not cold and not addressed and target.directed_elsewhere:
+        result.blocked_by_fuse, reason = "quiet", "让对方把自己的对话说完"
+    elif not reply:
+        result.blocked_by_fuse, reason = "empty_reply", "空回复"
+    elif is_repetitive_reply(reply, recent, threshold=0.85 if addressed else 0.55):
+        result.blocked_by_fuse, reason = "repeat_guard", "避免重复最近的发言"
+    elif result.lookup and not result.lookup.found and re.search(r"(?:什么|啥)(?:意思|玩意|梗)|这是(?:什么|啥)", reply):
+        result.blocked_by_fuse, reason = "unknown_jargon", "查不到就不追问"
+    else:
+        result.reply = reply
+        return result
+    result.decision = PlanDecision(action=PlanAction.IGNORE, reason=reason)
+    result.reply = result.reply_to_msg_id = None
+    return result
+
+
 class WhaleAgent:
     """
     2.0 核心大脑单轮编排：
@@ -96,6 +136,10 @@ class WhaleAgent:
                 blocked_by_fuse="empty_window",
             )
 
+        window = recent_messages[-25:]
+        if reason := quiet_reason(window, addressed_to_self, is_cold_chat):
+            return AgentTurnResult(PlanDecision(reason=reason), blocked_by_fuse="quiet")
+        cutoff = history_cutoff(window, before_ts_ms)
         # 1. 硬保险丝：睡眠静音（非直接 @ 不打扰）
         if self.life.should_block_for_sleep(is_direct_mention=addressed_to_self):
             return AgentTurnResult(
@@ -123,18 +167,24 @@ class WhaleAgent:
         if decision.action == PlanAction.LOOKUP and decision.lookup_query:
             lookup_result = await self.lookup.lookup(
                 decision.lookup_query,
-                before_ts_ms=before_ts_ms,
+                before_ts_ms=cutoff,
                 prefer_history=decision.prefer_history,
+                speaker=lookup_speaker(window, decision.lookup_speaker_index),
             )
-            decision, second_ms = await self.planner.decide(
-                recent_messages,
-                addressed_to_self=addressed_to_self,
-                is_cold_chat=is_cold_chat,
-                extra_lookup_context=lookup_result.summary,
-                cold_chat_life_hint=cold_chat_life_hint,
-                allow_lookup=False,
-            )
-            planner_ms += second_ms
+            if addressed_to_self and lookup_result.found and not is_cold_chat:
+                # 对方已经点名，查到依据后可直接交给表达器，省去重复的开口判断。
+                decision.action = PlanAction.REPLY
+                decision.angle = "针对点名的问题，按查到的证据回一句，拿不准的别编"
+            else:
+                decision, second_ms = await self.planner.decide(
+                    recent_messages,
+                    addressed_to_self=addressed_to_self,
+                    is_cold_chat=is_cold_chat,
+                    extra_lookup_context=lookup_result.summary,
+                    cold_chat_life_hint=cold_chat_life_hint,
+                    allow_lookup=False,
+                )
+                planner_ms += second_ms
 
         if decision.action != PlanAction.REPLY:
             return AgentTurnResult(
@@ -144,7 +194,8 @@ class WhaleAgent:
             )
 
         # 5. 日程与生活事件严格按需解锁（默认 None，物理隔离）
-        latest_text = recent_messages[-1].text
+        target = resolve_target(window, decision, addressed=addressed_to_self, cold=is_cold_chat)
+        latest_text = target.text
         life_hint = self.life.pull_context_if_asked(
             latest_text,
             addressed_to_self=addressed_to_self,
@@ -155,11 +206,7 @@ class WhaleAgent:
             consumed_event_id = cold_fresh_event.id
 
         # 先解析精准引用目标，并透传给 Replyer 确保回复内容与 QQ 引用楼层严格对齐
-        quote_target = _resolve_quote_target(
-            recent_messages,
-            decision.reply_to_index,
-            is_cold_chat=is_cold_chat,
-        )
+        quote_target = target if target is not window[-1] and _is_quotable_msg_id(target.msg_id) else None
         reply_to_msg_id = quote_target.msg_id if quote_target is not None else None
 
         # 6. 生成自然回复（对方点名要听语音且语音功能开启时，告诉表达器不要嘴硬说发不了）
@@ -172,38 +219,13 @@ class WhaleAgent:
             lookup_context=lookup_result.summary if lookup_result else None,
             life_hint=life_hint,
             reply_to_target=quote_target.rendered if quote_target is not None else None,
+            target=target,
+            social_context="" if is_cold_chat else group_context(window, target, self.lookup, before_ts_ms=cutoff),
             voice_requested=voice_requested,
             is_cold_chat=is_cold_chat,
         )
 
-        # 6.5 发群前确定性物理刹车：拦截与最近 15 分钟内自身发言高重合的车轱辘复读
-        if reply:
-            latest_ts_ms = recent_messages[-1].ts_ms
-            recent_self_texts = [
-                m.text
-                for m in recent_messages
-                if m.is_self and (latest_ts_ms - m.ts_ms) <= 15 * 60 * 1000
-            ][-3:]
-            repeat_threshold = 0.85 if addressed_to_self else 0.55
-            if is_repetitive_reply(reply, recent_self_texts, threshold=repeat_threshold):
-                return AgentTurnResult(
-                    decision=PlanDecision(
-                        action=PlanAction.IGNORE,
-                        reason="触发复读物理刹车，避免车轱辘重复",
-                    ),
-                    reply=None,
-                    lookup=lookup_result,
-                    blocked_by_fuse="repeat_guard",
-                    planner_ms=planner_ms,
-                    replyer_ms=replyer_ms,
-                    used_life_hint=life_hint is not None,
-                )
-
-        # 一旦一次性生活小事被注入并用于回复，立刻烧毁，绝不复读
-        if reply and consumed_event_id is not None:
-            self.life.mark_consumed(consumed_event_id)
-
-        return AgentTurnResult(
+        result = AgentTurnResult(
             decision=decision,
             reply=reply or None,
             lookup=lookup_result,
@@ -212,3 +234,7 @@ class WhaleAgent:
             used_life_hint=life_hint is not None,
             reply_to_msg_id=reply_to_msg_id,
         )
+        guard_reply(result, recent_messages, addressed=addressed_to_self, cold=is_cold_chat)
+        if result.reply and consumed_event_id is not None:
+            self.life.mark_consumed(consumed_event_id)
+        return result

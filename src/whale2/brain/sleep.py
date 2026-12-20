@@ -8,13 +8,14 @@ from typing import Any
 from whale2.legacy_db import ChatMessage
 from whale2.llm import LLMClient, LLMResponse, extract_json_object
 from whale2.memory.life import LifeController
-from whale2.memory.workspace import MemoryWorkspace
+from whale2.memory.store import L0Store
+from whale2.memory.workspace import MemoryWorkspace, _jargon_key_matches
 
 SLEEP_SYSTEM_PROMPT = """你是鲸鲸的睡眠期离线记忆整理代理（Sleep-time Agent）。
 现在群里安静了，你离线阅读今天的一段群聊原话，并结合已有群友印象卡做增量合并与精简，只输出一个严格 JSON 对象：
 {
   "new_jargon": [
-    {"term": "群内高频黑话/梗/常用工具简称", "meaning": "结合上下文归纳出的简短释义（不超过45字）"}
+    {"term": "原话中出现的群梗或简称", "meaning": "本群含义，含反讽时说明（不超过45字）", "usage": "什么情况下拿来接话、哪里该收手（不超过30字）"}
   ],
   "people_updates": [
     {
@@ -36,7 +37,7 @@ SLEEP_SYSTEM_PROMPT = """你是鲸鲸的睡眠期离线记忆整理代理（Slee
 2. 人物卡增量更新（Speaker-centered Compaction）：**只输出本批群聊中有实质新观察、新进展的群友**；如果某群友的[已有印象卡]在本批里没有值得新增或修订的新内容，**直接省略，不要把旧卡原样重抄进 people_updates**！需要更新时结合旧卡融合去重，总数严格不超过 8 条；绝不把 A 的事安到 B 头上；忽略只有一两句水话的路人。
 3. 习惯自省（Feedback / Self-Interaction → Pending Habits）：优先从[群友原始反馈记录]提炼；即使没有原始反馈记录，若[本批群聊原话]里出现群友明确纠正、打假、教导或吐槽 `[self]` 发言的真实互动（如指出鲸鲸瞎编、记错事实、复读、插话突兀），也可对照[已有生效相处习惯]和[当前待审习惯]，提炼 0–1 条尚未出现过的新建议写入 habits_updates；写清「遇到什么情境 → 具体怎么做」（如「被问用什么语音合成 → 不确定的技术细节别瞎编，直接说不太清楚」），绝不写「严禁/必须/下次注意」式空洞口号。没有明确纠偏/教导证据时返回 []，切勿硬凑。
 4. 防回环（Anti Recall-loop）：绝对不要把机器人自己念叨的生活琐事（如上课、食堂吃饭、烫嘴）写进长期记忆或大事记。
-5. 没有值得记录的内容时，对应数组返回 []。
+5. 重点看明确引用后别人怎么接、当事人是否跟着玩。人物卡可记录双方都乐意的互动方式和明确说过的边界，不因一次自嘲给人贴标签。没有证据就返回 []。
 6. JSON 格式铁律：所有字符串值内部严禁出现英文双引号 "，需要引用请一律用中文「」引号。"""
 
 
@@ -95,6 +96,7 @@ class SleepReport:
     filtered_loop_messages: int = 0
     batches_run: int = 0
     failed_batches: int = 0
+    processed_count: int = 0
     latency_ms: int = 0
 
 
@@ -118,6 +120,7 @@ class SleepConsolidator:
         peer_bot_ids: set[str] | None = None,
         peer_bot_names: set[str] | None = None,
         parse_retries: int = 1,
+        store: L0Store | None = None,
     ) -> None:
         self.llm = llm
         self.workspace = workspace
@@ -126,6 +129,7 @@ class SleepConsolidator:
         self.disable_thinking = disable_thinking
         self.max_notes_per_person = max_notes_per_person
         self.parse_retries = max(0, int(parse_retries))
+        self.store = store
         # 默认空集合，由外部配置（Settings.peer_bot_ids / peer_bot_names）注入
         self.peer_bot_ids = set(peer_bot_ids) if peer_bot_ids is not None else set()
         self.peer_bot_names = (
@@ -144,6 +148,20 @@ class SleepConsolidator:
                 return True
         return False
 
+    def _jargon_speakers(self, term: str, batch: list[tuple[int, ChatMessage]]) -> set[str]:
+        key = term.lower()
+        speakers = {
+            m.user_id for _, m in batch if not m.is_self and _jargon_key_matches(key, m.text.lower())
+        }
+        # 本批至少有一条真人原话，再向前核实其他人是否也用过这个词。
+        if len(speakers) == 1 and self.store is not None:
+            for hit in self.store.search(term, before_ts_ms=batch[0][1].ts_ms, limit=24):
+                if hit.is_self or self._is_peer_bot(hit.to_message()):
+                    continue
+                if _jargon_key_matches(key, hit.text.lower()):
+                    speakers.add(hit.user_id)
+        return speakers
+
     async def consolidate(
         self,
         messages: list[ChatMessage],
@@ -152,8 +170,8 @@ class SleepConsolidator:
         batch_size: int = 120,
     ) -> SleepReport:
         report = SleepReport()
-        clean_entries: list[tuple[str, str]] = []
-        for m in messages:
+        clean_entries: list[tuple[int, ChatMessage]] = []
+        for index, m in enumerate(messages, start=1):
             if m.is_self and self.life.is_recall_loop_text(m.text):
                 report.filtered_loop_messages += 1
                 continue
@@ -162,13 +180,9 @@ class SleepConsolidator:
                 continue
             if not (m.text or "").strip() and not (m.media_summary or "").strip():
                 continue
-            uid_tag = "self" if m.is_self else m.user_id
-            line = m.rendered
-            if len(line) > 150:
-                line = line[:150] + "…"
-            clean_entries.append((uid_tag, f"[{uid_tag}] {line}"))
+            clean_entries.append((index, m))
 
-        pending_feedback = self.workspace.read_pending_feedback()
+        pending_feedback = self.workspace.read_pending_feedback()[:30]
         existing_habits = self.workspace.load_habits(max_items=12)
         existing_pending_habits = self.workspace.load_pending_habits()
         if not clean_entries and not pending_feedback:
@@ -191,7 +205,8 @@ class SleepConsolidator:
         for batch_idx, batch in enumerate(batches):
             report.batches_run += 1
 
-            batch_uids = list(dict.fromkeys(uid for uid, _ in batch if uid != "self"))
+            speakers = {m.user_id: m.nickname for _, m in batch if not m.is_self}
+            batch_uids = list(speakers)
             existing_cards = self.workspace.render_active_people(batch_uids, max_people=10)
             existing_jargon = self.workspace.list_jargon_terms(max_terms=150)
 
@@ -205,7 +220,7 @@ class SleepConsolidator:
                 )
             if existing_cards:
                 user_parts.append(f"[本批活跃群友已有印象卡（请融合去重后输出）]\n{existing_cards}")
-            batch_has_self = any(uid == "self" for uid, _ in batch)
+            batch_has_self = any(m.is_self for _, m in batch)
             want_habit_review = (batch_idx == 0 and bool(pending_feedback)) or batch_has_self
             if want_habit_review:
                 if existing_habits:
@@ -221,10 +236,16 @@ class SleepConsolidator:
             if batch_idx == 0 and pending_feedback:
                 user_parts.append(
                     "[今日群友原始反馈记录（请提炼新增「情境 → 做法」写入 habits_updates 待审）]\n"
-                    + "\n".join(f"- {fb}" for fb in pending_feedback[-30:])
+                    + "\n".join(f"- {fb}" for fb in pending_feedback)
                 )
             if batch:
-                user_parts.append("[本批群聊原话]\n" + "\n".join(line for _, line in batch))
+                positions = {m.msg_id: i for i, m in batch}
+                lines = []
+                for i, m in batch:
+                    uid = "self" if m.is_self else m.user_id
+                    quote = f" 接#{positions[m.reply_to]}" if m.reply_to in positions else ""
+                    lines.append(f"[{uid}] [#{i}{quote}] {m.rendered[:150]}")
+                user_parts.append("[本批群聊原话]\n" + "\n".join(lines))
 
             prompt_messages = [
                 {"role": "system", "content": SLEEP_SYSTEM_PROMPT},
@@ -251,6 +272,9 @@ class SleepConsolidator:
 
                 try:
                     data = extract_json_object(resp.content)
+                    for field_name in ("people_updates", "new_jargon", "daily_highlights", "habits_updates"):
+                        if not isinstance(data.get(field_name, []), list):
+                            raise ValueError(f"{field_name} 应为数组")
                     break
                 except Exception as exc:
                     detail = _format_parse_error_detail(resp, exc)
@@ -269,24 +293,44 @@ class SleepConsolidator:
                     break
 
             if data is None:
-                continue
+                # 只提交连续成功的前缀，下次从失败批次开始，保留人物卡的时间顺序。
+                break
 
             for item in data.get("new_jargon") or []:
+                if not isinstance(item, dict):
+                    continue
                 term = str(item.get("term") or "").strip()
-                meaning = str(item.get("meaning") or "").strip()
-                if term and meaning and self.workspace.upsert_jargon(term, meaning, source="群内归纳"):
+                meaning = " ".join(str(item.get("meaning") or "").split())[:80]
+                if not 2 <= len(term) <= 24 or not meaning or term.upper() in self.peer_bot_names:
+                    continue
+                if term.isdigit() or re.search(r"[\r\n*/|、,，]", term):
+                    continue
+                evidence = self._jargon_speakers(term, batch)
+                if not evidence:
+                    continue
+                usage = " ".join(str(item.get("usage") or "").split())[:30]
+                if usage and len(evidence) > 1:
+                    meaning += f"。用法：{usage}"
+                source = f"群内归纳，{len(evidence)} 人使用" if len(evidence) > 1 else "单人用例，待印证"
+                if self.workspace.upsert_jargon(term, meaning, source=source):
                     report.added_jargon.append(term)
 
             for p in data.get("people_updates") or []:
+                if not isinstance(p, dict):
+                    continue
                 uid = str(p.get("user_id") or "").strip()
-                nick = str(p.get("nickname") or uid).strip()
+                if uid not in speakers or not uid or uid.lower() == "self":
+                    continue
+                nick = " ".join((speakers[uid] or uid).split())
                 # 兼容新版 merged_notes 与旧版 notes 字段
                 raw_notes = p.get("merged_notes") or p.get("notes") or []
+                if not isinstance(raw_notes, list):
+                    continue
                 notes = _dedupe_notes(
-                    [str(n) for n in raw_notes],
+                    [" ".join(n.split())[:80] for n in raw_notes if isinstance(n, str) and not self.life.is_recall_loop_text(n)],
                     max_items=self.max_notes_per_person,
                 )
-                if not uid or uid.lower() == "self" or not notes:
+                if not notes:
                     continue
 
                 if p.get("merged_notes"):
@@ -311,7 +355,7 @@ class SleepConsolidator:
 
             for hl in data.get("daily_highlights") or []:
                 hl_str = str(hl).strip()
-                if hl_str and hl_str not in report.daily_highlights:
+                if hl_str and not self.life.is_recall_loop_text(hl_str) and hl_str not in report.daily_highlights:
                     report.daily_highlights.append(hl_str)
 
             if want_habit_review:
@@ -348,9 +392,11 @@ class SleepConsolidator:
                             existing_pending_habits = self.workspace.load_pending_habits()
                     if from_feedback:
                         feedback_consumed = True
+            if batch:
+                report.processed_count = batch[-1][0]
 
         if feedback_consumed:
-            self.workspace.clear_pending_feedback()
+            self.workspace.consume_feedback(pending_feedback)
 
         if day_label and report.daily_highlights:
             daily_dir = self.workspace.root / "DAILY"

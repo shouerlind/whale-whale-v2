@@ -6,6 +6,7 @@ from datetime import datetime
 from typing import Any, Protocol
 
 from whale2.brain.agent import AgentTurnResult
+from whale2.brain.conversation import focus_message
 from whale2.brain.planner import PlanAction
 from whale2.brain.sleep import SleepConsolidator
 from whale2.channel.onebot11 import ChannelAdapter, IncomingMessage
@@ -54,11 +55,7 @@ def _delegate(target: str, attr: str) -> property:
 
 
 class WhaleRuntime:
-    """
-    Whale Whale 2.0 精简事件协调器：
-    通过 GroupContext 串联 MediaEnricher、DeliveryPipeline、OwnerCommandRouter 与 BackgroundScheduler，
-    自身只负责入站防抖聚合、大脑回合编排与进程生命周期管理。
-    """
+    """协调入站防抖、群聊决策与进程生命周期。"""
 
     _day_buffer = _delegate("ctx", "day_buffer")
     _muted = _delegate("ctx", "muted")
@@ -115,7 +112,8 @@ class WhaleRuntime:
         self.scheduler = BackgroundScheduler(
             self.ctx, brain, self.delivery, self.owner_router, sleeper=sleeper, checkin=checkin
         )
-        self._pending_addressed, self._pending_trigger_ts_ms = False, 0
+        self._pending_addressed = False
+        self._pending_msg: ChatMessage | None = None
         self._debounce_task: asyncio.Task[None] | None = None
         self._flush_task: asyncio.Task[None] | None = None
         self._dirty_during_flush = self._wait_recheck_used = self._closed = False
@@ -144,6 +142,7 @@ class WhaleRuntime:
         ]
         for t in pending:
             t.cancel()
+        self._dirty_during_flush = False
         self._bg_tasks.clear()
         self._debounce_task = self._flush_task = None
         if pending:
@@ -177,7 +176,8 @@ class WhaleRuntime:
         is_peer = (not inc.is_self) and self.peer_guard.is_peer_bot(inc.nickname, inc.user_id)
         media_summary = await self.media.enrich(inc, is_peer=is_peer)
         chat_msg, addressed = self.ctx.build_chat_message(inc, media_summary=media_summary)
-        self.l0_store.append_many([chat_msg])
+        if not self.l0_store.append_many([chat_msg]):
+            return
         if inc.is_self:
             self.ctx.recent.append(chat_msg)
             self.ctx.day_buffer.append(chat_msg)
@@ -198,7 +198,8 @@ class WhaleRuntime:
         self.ctx.capture_feedback(inc, addressed=addressed)
 
         self._pending_addressed = self._pending_addressed or addressed
-        self._pending_trigger_ts_ms = inc.ts_ms
+        if addressed or not self._pending_addressed:
+            self._pending_msg = chat_msg
         self._wait_recheck_used = False
         if self._flush_task is not None and not self._flush_task.done():
             self._dirty_during_flush = True
@@ -249,7 +250,8 @@ class WhaleRuntime:
             if not self.ctx.recent:
                 return None
             addressed = self._pending_addressed
-            trigger_ts_ms = self._pending_trigger_ts_ms
+            window = self.ctx.pending_window(self._pending_msg)
+            self._pending_msg = None
             self._pending_addressed = False
             if self.peer_guard.should_yield(addressed_to_self=addressed):
                 return None
@@ -263,9 +265,9 @@ class WhaleRuntime:
                 })
                 return None
 
-            window = list(self.ctx.recent)
-            if not window or window[-1].is_self:
+            if window[-1].is_self:
                 return None
+            trigger = focus_message(window, addressed)
             try:
                 result = await self.brain.process_turn(
                     window, addressed_to_self=addressed, before_ts_ms=int(time.time() * 1000)
@@ -275,33 +277,33 @@ class WhaleRuntime:
                 raise
             if "决策解析失败" in (result.decision.reason or ""):
                 await self.owner_router.notify_owners(self.health.record_llm_failure(result.decision.reason))
-            else:
+            elif result.blocked_by_fuse not in {"asleep", "quiet", "empty_window"}:
                 self.health.record_llm_success()
 
-            if result.decision.action == PlanAction.WAIT and not self._wait_recheck_used:
+            if result.decision.action == PlanAction.WAIT and not self._wait_recheck_used and not self._dirty_during_flush:
                 self._wait_recheck_used = True
                 self._pending_addressed = addressed
                 self._schedule_debounce(self.settings.wait_recheck_seconds, wait_baseline_id=window[-1].msg_id)
 
             stale = bool(
-                result.reply and trigger_ts_ms > 0
-                and ((time.time() * 1000 - trigger_ts_ms) / 1000.0) > self.settings.stale_cutoff_seconds
+                result.reply and trigger.ts_ms > 0
+                and (time.time() - trigger.ts_ms / 1000) > self.settings.stale_cutoff_seconds
             )
             receipt = DeliveryReceipt(False)
             if result.reply and not stale and not self.settings.shadow_mode:
                 try:
                     receipt = await self.delivery.deliver(
                         result,
-                        trigger_text=window[-1].text,
+                        trigger_text=trigger.text,
                         is_proactive=not addressed,
-                        force_voice=addressed and is_voice_request(window[-1].text),
+                        force_voice=addressed and is_voice_request(trigger.text),
                     )
                 except Exception as exc:
                     print(f"[whale2] 外发失败: {exc!r}", flush=True)
 
             record_turn_decision(
                 self.ctx, result, receipt,
-                latest_input=window[-1].rendered, addressed=addressed, stale=stale,
+                latest_input=trigger.rendered, addressed=addressed, stale=stale,
             )
             return result
 
@@ -318,10 +320,7 @@ class WhaleRuntime:
                 finally:
                     queue.task_done()
 
-        self._bg_tasks = [
-            asyncio.create_task(_consume()),
-            *self.scheduler.spawn_tasks(),
-        ]
+        self._bg_tasks = [asyncio.create_task(_consume()), *self.scheduler.spawn_tasks()]
         if self.web_console is not None:
             self.web_console.start_safe()
         mode_str = "影子模式（只看不发）" if self.settings.shadow_mode else "正式发言模式"

@@ -20,6 +20,8 @@ class ChatMessage:
     is_self: bool
     reply_to: str | None = None
     media_summary: str | None = None
+    addressed_to_self: bool = False
+    directed_elsewhere: bool = False
 
     @property
     def time_str(self) -> str:

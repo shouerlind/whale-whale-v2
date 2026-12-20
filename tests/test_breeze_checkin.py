@@ -173,7 +173,7 @@ async def test_runtime_checkin_once_marks_day_and_skips_same_day(tmp_path: Path)
             )
 
     fake = FakeCheckin()
-    settings = Settings(shadow_log_path=tmp_path / "shadow.jsonl", vision_enabled=False)
+    settings = Settings(_env_file=None, shadow_log_path=tmp_path / "shadow.jsonl", vision_enabled=False)
     l0 = L0Store(":memory:")
     runtime = WhaleRuntime(settings, channel=None, brain=None, l0_store=l0, checkin=fake)  # type: ignore[arg-type]
     try:

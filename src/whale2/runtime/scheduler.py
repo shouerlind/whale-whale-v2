@@ -30,6 +30,7 @@ HEALTH_PROBE_INTERVAL_SECONDS = 180.0
 
 # 睡眠期记忆固结：L0 持久游标键与单次整理上限（覆盖日均 1100-2000 条全量群聊，启动补消化最多回看 48 小时）
 SLEEP_BATCH_LIMIT = 2000
+SLEEP_CURSOR_MSG_KEY = "last_sleep_msg_id"
 SLEEP_CATCHUP_DELAY_SECONDS = 30.0
 SLEEP_CATCHUP_GAP_SECONDS = 20 * 3600.0
 SLEEP_CATCHUP_MAX_AGE_SECONDS = 48 * 3600.0
@@ -117,6 +118,11 @@ class BackgroundScheduler:
     def _sleep_day_label(batch: list[ChatMessage]) -> str:
         return datetime.fromtimestamp(batch[-1].ts_ms / 1000.0, tz=CST).strftime("%Y-%m-%d")
 
+    def _unprocessed(self, cursor: int, limit: int) -> list[ChatMessage]:
+        return self.ctx.l0_store.messages_since(
+            cursor, limit=limit, after_msg_id=self.ctx.l0_store.get_kv(SLEEP_CURSOR_MSG_KEY),
+        )
+
     async def consolidate_from_l0(
         self,
         *,
@@ -128,7 +134,7 @@ class BackgroundScheduler:
             return 0, None, "睡眠整理器未启用。"
         cursor = self.ctx.sleep_cursor_ms()
         effective_cursor = max(cursor, min_cursor_ms) if min_cursor_ms is not None else cursor
-        batch = self.ctx.l0_store.messages_since(effective_cursor, limit=SLEEP_BATCH_LIMIT)
+        batch = self._unprocessed(effective_cursor, SLEEP_BATCH_LIMIT)
         has_feedback = bool(self.ctx.workspace and self.ctx.workspace.read_pending_feedback())
         if not batch and not has_feedback:
             return 0, None, "没有新的未整理群聊，无需整理。"
@@ -151,17 +157,19 @@ class BackgroundScheduler:
         except Exception as exc:
             print(f"[sleep] {trigger}失败（游标未推进，下轮重试）: {exc!r}", flush=True)
             return len(batch), None, f"睡眠整理失败：{exc!r}"
-        batches_run = int(getattr(report, "batches_run", 0) or 0)
         failed_batches = int(getattr(report, "failed_batches", 0) or 0)
-        if batches_run > 0 and failed_batches >= batches_run:
-            print(f"[sleep] {trigger}全部批次调用/解析失败（游标未推进，下轮重试）", flush=True)
-            return len(batch), None, "睡眠整理全部批次失败，游标未推进，稍后重试。"
-        if batch:
-            self.ctx.l0_store.set_kv(SLEEP_CURSOR_KEY, str(batch[-1].ts_ms))
-            consumed_ids = {m.msg_id for m in batch}
+        processed = batch[:getattr(report, "processed_count", 0)] if failed_batches else batch
+        if processed:
+            self.ctx.l0_store.set_kv_many({
+                SLEEP_CURSOR_KEY: str(processed[-1].ts_ms),
+                SLEEP_CURSOR_MSG_KEY: processed[-1].msg_id,
+            })
+            consumed_ids = {m.msg_id for m in processed}
             self.ctx.day_buffer = [
                 m for m in self.ctx.day_buffer if m.msg_id not in consumed_ids
             ]
+        if failed_batches:
+            return len(batch), None, f"睡眠整理失败，已完成 {len(processed)} 条，稍后从失败批次重试。"
         return len(batch), report, "ok"
 
     async def _notify_pending_habits_if_any(
@@ -199,7 +207,7 @@ class BackgroundScheduler:
             return False
         min_cursor_ms = cur_ms - int(SLEEP_CATCHUP_MAX_AGE_SECONDS * 1000)
         effective_cursor = max(cursor, min_cursor_ms)
-        if not self.ctx.l0_store.messages_since(effective_cursor, limit=1):
+        if not self._unprocessed(effective_cursor, 1):
             return False
         async with self.ctx.sleep_lock:
             count, report, status = await self.consolidate_from_l0(

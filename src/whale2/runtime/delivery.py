@@ -121,6 +121,28 @@ class DeliveryPipeline:
         self.channel = channel
         self.sticker_picker = sticker_picker
 
+    def _remember_sent(self, msg_id: str | None, text: str, reply_to: str | None) -> None:
+        now_ms = int(time.time() * 1000)
+        sent = ChatMessage(
+            msg_id=msg_id or f"self_{time.time_ns()}", ts_ms=now_ms,
+            user_id=self.ctx.self_id, nickname=self.ctx.self_name, text=text,
+            is_self=True, reply_to=reply_to,
+        )
+        if self.ctx.l0_store.append_many([sent]):
+            self.ctx.recent.append(sent)
+            self.ctx.day_buffer.append(sent)
+
+    def _count_delivery(self, is_proactive: bool) -> None:
+        self.ctx.health.record_onebot_connected()
+        self.ctx.health.record_qq_online_status(online=True)
+        self.ctx.rate_fuse.record_sent(is_proactive=is_proactive)
+        self.ctx.roll_sent_day()
+        self.ctx.sent_count_today += 1
+        self.ctx.persist_state()
+
+    def _can_send(self) -> bool:
+        return not self.ctx.settings.shadow_mode and not self.ctx.muted
+
     async def deliver(
         self,
         result: AgentTurnResult,
@@ -130,7 +152,7 @@ class DeliveryPipeline:
         force_voice: bool = False,
     ) -> DeliveryReceipt:
         reply = result.reply
-        if not reply:
+        if not reply or self.ctx.settings.shadow_mode:
             return DeliveryReceipt(False)
         if self.ctx.muted:
             print("[mute] 临时静音中，跳过外发（群聊消息仍入 L0）", flush=True)
@@ -145,70 +167,54 @@ class DeliveryPipeline:
         voice = self.ctx.voice
         if voice is not None and voice.should_synthesize(reply, force=force_voice):
             # 语音合成与拟人等待并行，不额外叠加无谓等待
-            synth_task = asyncio.create_task(voice.synthesize(reply))
-            await asyncio.sleep(delay)
-            voice_path = await synth_task
+            voice_path, _ = await asyncio.gather(voice.synthesize(reply), asyncio.sleep(delay))
         else:
             await asyncio.sleep(delay)
 
-        sent_voice: str | None = None
+        if not self._can_send():
+            return DeliveryReceipt(False)
         sent_sticker: str | None = None
         if voice_path is not None:
             try:
-                await self.channel.send_group_voice(self.ctx.group_id, voice_path)
-                sent_voice = voice_path.name
-                print(f"[media] 已发送语音条：{sent_voice}", flush=True)
+                msg_id = await self.channel.send_group_voice(self.ctx.group_id, voice_path)
             except Exception as exc:
                 if _is_qq_offline_error(exc):
                     self.ctx.health.record_qq_online_status(online=False, detail=str(exc))
                 print(f"[media] 语音条发送失败，已自动降级为文字: {exc!r}", flush=True)
-                voice_path = None
+            else:
+                self._count_delivery(is_proactive)
+                self._remember_sent(msg_id, reply, None)
+                return DeliveryReceipt(True, voice_file=voice_path.name)
 
-        if voice_path is None:
-            segments = split_natural_segments(reply)
-            for idx, seg in enumerate(segments):
-                if idx > 0:
-                    await asyncio.sleep(1.1)
+        segments = split_natural_segments(reply)
+        for idx, seg in enumerate(segments):
+            if idx > 0:
+                await asyncio.sleep(1.1)
+            if not self._can_send():
+                return DeliveryReceipt(idx > 0)
+            quote = result.reply_to_msg_id if idx == 0 else None
+            try:
+                msg_id = await self.channel.send_group_message(self.ctx.group_id, seg, reply_to=quote)
+            except Exception as exc:
+                if _is_qq_offline_error(exc):
+                    self.ctx.health.record_qq_online_status(online=False, detail=str(exc))
+                if idx == 0:
+                    raise
+                print(f"[media] 后续分段发送失败: {exc!r}", flush=True)
+                return DeliveryReceipt(True)
+            if idx == 0:
+                self._count_delivery(is_proactive)
+            self._remember_sent(msg_id, seg, quote)
+
+        if self._can_send() and self.sticker_picker is not None:
+            sticker = self.sticker_picker.pick(reply)
+            if sticker is not None:
                 try:
-                    await self.channel.send_group_message(
-                        self.ctx.group_id,
-                        seg,
-                        reply_to=result.reply_to_msg_id if idx == 0 else None,
-                    )
+                    msg_id = await self.channel.send_group_image(self.ctx.group_id, sticker)
+                    sent_sticker = sticker.name
+                    self._remember_sent(msg_id, "[表情包]", None)
                 except Exception as exc:
                     if _is_qq_offline_error(exc):
                         self.ctx.health.record_qq_online_status(online=False, detail=str(exc))
-                    raise
-            # 表情包只在命中标签且不在冷却期时补一张，失败打日志但不阻断主链路
-            if self.sticker_picker is not None:
-                sticker = self.sticker_picker.pick(reply)
-                if sticker is not None:
-                    try:
-                        await self.channel.send_group_image(self.ctx.group_id, sticker)
-                        sent_sticker = sticker.name
-                        print(f"[media] 已发送表情包：{sent_sticker}", flush=True)
-                    except Exception as exc:
-                        if _is_qq_offline_error(exc):
-                            self.ctx.health.record_qq_online_status(online=False, detail=str(exc))
-                        print(f"[media] 表情包发送失败 ({sticker.name}): {exc!r}", flush=True)
-
-        self.ctx.health.record_onebot_connected()
-        self.ctx.health.record_qq_online_status(online=True)
-        self.ctx.rate_fuse.record_sent(is_proactive=is_proactive)
-        self.ctx.roll_sent_day()
-        self.ctx.sent_count_today += 1
-        self.ctx.persist_state()
-
-        now_ms = int(time.time() * 1000)
-        sent_msg = ChatMessage(
-            msg_id=f"self_{now_ms}",
-            ts_ms=now_ms,
-            user_id=self.ctx.self_id,
-            nickname=self.ctx.self_name,
-            text=reply,
-            is_self=True,
-        )
-        self.ctx.l0_store.append_many([sent_msg])
-        self.ctx.recent.append(sent_msg)
-        self.ctx.day_buffer.append(sent_msg)
-        return DeliveryReceipt(True, voice_file=sent_voice, sticker_file=sent_sticker)
+                    print(f"[media] 表情包发送失败 ({sticker.name}): {exc!r}", flush=True)
+        return DeliveryReceipt(bool(segments), sticker_file=sent_sticker)

@@ -1,7 +1,11 @@
 from __future__ import annotations
 
-from whale2.brain.agent import AgentTurnResult
-from whale2.brain.planner import PlanAction, PlanDecision, format_cst_now
+from whale2.brain.agent import AgentTurnResult, _is_quotable_msg_id, guard_reply, resolve_target
+from whale2.brain.conversation import STYLE_GUIDE, focus_message, group_context, quiet_reason
+from whale2.brain.planner import (
+    PlanAction, PlanDecision, format_cst_now, format_partitioned_chat, history_cutoff, lookup_speaker,
+    summarize_self_activity,
+)
 from whale2.brain.replyer import sanitize_reply
 from whale2.legacy_db import ChatMessage
 from whale2.llm import LLMClient, extract_json_object
@@ -38,6 +42,7 @@ class SingleHopBrain:
         return (
             f"{self.workspace.soul}\n\n"
             f"{self.workspace.group_vibe}\n\n"
+            f"{STYLE_GUIDE}\n\n"
             "## 单跳决策与发言输出协议（严格输出单个 JSON 对象）\n"
             "请先判断此刻该不该开口，再在需要时直接写出鲸鲸发到群里的那一句话：\n"
             "{\n"
@@ -45,12 +50,15 @@ class SingleHopBrain:
             '  "reason": "15字以内判断理由",\n'
             '  "lookup_query": "仅 action==lookup 时填1个词条或历史关键词，否则空",\n'
             '  "prefer_history": false,\n'
-            '  "reply": "仅 action==reply 时填要发的6-22字温柔自然口语，绝不带括号动作或引号，否则空"\n'
+            '  "lookup_speaker_index": null,\n'
+            '  "reply_to_index": null,\n'
+            '  "reply": "仅 reply 时填要发的口语短句，不写括号动作或引号，否则空"\n'
             "}\n\n"
             "判断原则：\n"
-            "1. 看到好玩梗图、有趣分享或公共话题可大方 reply 温柔捧哏；私人对接/调教FM机器人/单字刷屏/纯互骂选 ignore；话头刚起或敏感图选 wait。\n"
+            "1. 被点名就接找你的那句。旁听时只接新话题，已经很活跃或别人在单独对接就 ignore，话头没说完选 wait。\n"
             "2. 遇不懂的新词或群内旧事且想接话时，优先 lookup 后台查，绝不在群里傻乎乎追问「这是什么呀」。\n"
-            "3. 保持温柔软糯、平视群友的亲切口吻，禁止微博锐评式刻薄吐槽或居高临下指点，绝不硬拐课表与旧琐事。"
+            "3. 只接一个人的话。接较早一条时 reply_to_index 填对应的 # 序号，接最后一句或冷场填 null。\n"
+            "4. 查群聊旧事时 prefer_history 填 true，只查特定发言人时 lookup_speaker_index 填他本次发言的 # 序号。"
         )
 
     async def process_turn(
@@ -72,14 +80,19 @@ class SingleHopBrain:
                 blocked_by_fuse="asleep",
             )
 
-        window = recent_messages[-30:]
-        chat_lines = "\n".join(m.rendered for m in window)
-        active_uids = [m.user_id for m in reversed(window) if not m.is_self]
+        window = recent_messages[-25:]
+        focus = focus_message(window, addressed_to_self)
+        if reason := quiet_reason(window, addressed_to_self, is_cold_chat):
+            return AgentTurnResult(PlanDecision(reason=reason), blocked_by_fuse="quiet")
+        cutoff = history_cutoff(window, before_ts_ms)
+        chat_lines = format_partitioned_chat(window)
+        active_uids = [m.user_id for m in [focus, *reversed(window)] if not m.is_self]
         people_cards = self.workspace.render_active_people(active_uids, max_people=5)
-        jargon_hits = self.workspace.match_jargon_in_text(chat_lines)
-        recent_daily = self.workspace.render_recent_daily(days=2, max_items_per_day=5)
+        social = "" if is_cold_chat else group_context(window, focus, self.lookup, before_ts_ms=cutoff)
+        habits = self.workspace.render_habits()
+        recent_daily = self.workspace.turn_daily(focus.text, cold=is_cold_chat)
         life_hint = self.life.pull_context_if_asked(
-            window[-1].text,
+            focus.text,
             addressed_to_self=addressed_to_self,
         )
         consumed_event_id: str | None = None
@@ -92,17 +105,22 @@ class SingleHopBrain:
         async def _call_once(extra_lookup: str | None, allow_lookup: bool) -> tuple[dict, int]:
             parts = [
                 f"[当前北京时间] {format_cst_now()}",
+                f"[你的近期活跃度] {summarize_self_activity(window)}",
                 f"[是否直接找鲸鲸] {'是' if addressed_to_self else '否'}",
                 f"[允许 lookup] {'是' if allow_lookup else '否（直接选 ignore/wait/reply）'}",
             ]
+            if addressed_to_self:
+                parts.append(f"[本轮直接找你的是 #{window.index(focus) + 1}] 请接这句话。")
             if is_cold_chat:
                 parts.append("[冷场主动冒泡机会] 群里安静了一阵，可以自然抛个轻松话头或分享一句近况，不要选 wait。")
             if people_cards:
                 parts.append(f"[在场群友印象]\n{people_cards}")
             if recent_daily:
                 parts.append(f"[近两日群聊大事记（仅供跨天记事参考）]\n{recent_daily}")
-            if jargon_hits:
-                parts.append("[群内黑话参考]\n" + "\n".join(f"- {j}" for j in jargon_hits))
+            if habits:
+                parts.append(f"[已确认的相处习惯]\n{habits}")
+            if social:
+                parts.append(social)
             if extra_lookup:
                 parts.append(f"[后台刚查到的资料，自然融入别显摆]\n{extra_lookup}")
             if life_hint:
@@ -123,7 +141,7 @@ class SingleHopBrain:
             try:
                 return extract_json_object(resp.content), resp.latency_ms
             except Exception:
-                return {"action": "ignore", "reason": "解析失败沉默"}, resp.latency_ms
+                return {"action": "ignore", "reason": "决策解析失败，默认沉默"}, resp.latency_ms
 
         data, ms = await _call_once(None, True)
         lookup_result: LookupResult | None = None
@@ -131,34 +149,33 @@ class SingleHopBrain:
         if data.get("action") == "lookup" and data.get("lookup_query"):
             lookup_result = await self.lookup.lookup(
                 str(data["lookup_query"]),
-                before_ts_ms=before_ts_ms,
+                before_ts_ms=cutoff,
                 prefer_history=bool(data.get("prefer_history", False)),
+                speaker=lookup_speaker(window, data.get("lookup_speaker_index")),
             )
             data, ms2 = await _call_once(lookup_result.summary, False)
             ms += ms2
 
         try:
-            action = PlanAction(str(data.get("action", "ignore")))
+            decision = PlanDecision.model_validate(data)
         except ValueError:
-            action = PlanAction.IGNORE
-
-        decision = PlanDecision(
-            action=action,
-            reason=str(data.get("reason") or ""),
-            lookup_query=str(data.get("lookup_query") or ""),
-        )
-        reply = sanitize_reply(str(data.get("reply") or "")) if action == PlanAction.REPLY else None
-        if action == PlanAction.REPLY and not reply:
-            decision.action = PlanAction.IGNORE
-            reply = None
-        if reply and consumed_event_id is not None:
-            self.life.mark_consumed(consumed_event_id)
-
-        return AgentTurnResult(
+            decision = PlanDecision(reason="决策解析失败，默认沉默")
+        if decision.action == PlanAction.LOOKUP or (decision.action == PlanAction.WAIT and is_cold_chat):
+            decision = PlanDecision(reason="本轮结束，保持安静")
+        target = resolve_target(window, decision, addressed=addressed_to_self, cold=is_cold_chat)
+        reply = sanitize_reply(str(data.get("reply") or "")) if decision.action == PlanAction.REPLY else None
+        result = AgentTurnResult(
             decision=decision,
             reply=reply,
             lookup=lookup_result,
             planner_ms=ms,
             replyer_ms=0,
             used_life_hint=life_hint is not None,
+            reply_to_msg_id=(
+                target.msg_id if reply and target is not window[-1] and _is_quotable_msg_id(target.msg_id) else None
+            ),
         )
+        guard_reply(result, recent_messages, addressed=addressed_to_self, cold=is_cold_chat)
+        if result.reply and consumed_event_id is not None:
+            self.life.mark_consumed(consumed_event_id)
+        return result

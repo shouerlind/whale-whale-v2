@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pydantic import BaseModel, Field
 
+from whale2.brain.conversation import focus_message, tone_hint
 from whale2.legacy_db import ChatMessage
 from whale2.llm import LLMClient, extract_json_object
 from whale2.memory.workspace import MemoryWorkspace
@@ -32,6 +33,7 @@ class PlanDecision(BaseModel):
     angle: str = ""  # 若 reply，简述切入点（一句短话，不是草稿）
     lookup_query: str = ""  # 若 lookup，要查的词条或历史关键词
     prefer_history: bool = False  # lookup 时是否偏向翻群聊历史原话
+    lookup_speaker_index: int | None = None
     confidence: float = Field(default=0.5, ge=0.0, le=1.0)
     reply_to_index: int | None = None  # 仅当明确回复较早某条时填短序号；顺着最后一条聊填 null
 
@@ -45,6 +47,7 @@ PLANNER_SYSTEM_PROMPT = """你是熟人 QQ 小群里的活人群友「鲸鲸」�
 - angle: 若 action=="reply"，写一句 24 字以内的具体切入角度，必须点明你要接的是[刚才新冒出来的消息]里的哪件事/哪张图（不要写完整台词，不要回头接旧梗，不要往自己上课/吃饭上硬拐）；否则空字符串
 - lookup_query: 若 action=="lookup"，**只写 1 个 2–10 字的核心词条/专有名词/缩写**（如 "丝之歌"、"反重力"、"agy"），严禁用空格拼长搜索短语，严禁查激活码/乱码/链接；否则空字符串
 - prefer_history: 布尔值，想翻群里以前谁说过这个词/事则 true，想查外部梗/软件/百科则 false
+- lookup_speaker_index: 只在需要特定群友以前说过的原话时，填该群友本次发言的短序号（如问「我上次说的」就填提问者那条），其他情况填 null
 - confidence: 0 到 1 之间的小数
 - reply_to_index: 仅当 action=="reply" 且你明确在回应较早的某条消息时，填那条消息的短序号（如 3）；当最近几条有多位群友并行聊不同话题、而你想接的不是最后一条时，务必填上对应目标消息的短序号防止串台；如果只是顺着最后一条聊或冷场起头，填 null
 
@@ -103,6 +106,21 @@ def split_context_window(
     return indexed[:first_fresh_pos], indexed[first_fresh_pos:]
 
 
+def lookup_speaker(window: list[ChatMessage], index: int | None) -> str | None:
+    if isinstance(index, int) and 1 <= index <= len(window):
+        speaker = window[index - 1]
+        if not speaker.is_self:
+            return speaker.user_id
+    return None
+
+
+def history_cutoff(window: list[ChatMessage], before_ts_ms: int | None) -> int:
+    """当前这波消息已入库，不能再拿它们证明自己以前听过这个梗。"""
+    _, fresh = split_context_window(window)
+    start = min((m.ts_ms for _, m in fresh), default=window[-1].ts_ms)
+    return min(start, before_ts_ms) if before_ts_ms is not None else start
+
+
 def summarize_self_activity(recent_messages: list[ChatMessage]) -> str:
     """基于消息窗口计算客观的自身近期发言密度，让 Planner 像真人一样有呼吸感。"""
     if not recent_messages:
@@ -133,11 +151,18 @@ def format_partitioned_chat(
 ) -> str:
     """将群聊窗口渲染为带清晰新旧分界的文本，防止旧梗图劫持注意力。"""
     background, fresh = split_context_window(window, fresh_seconds=fresh_seconds)
+    positions = {m.msg_id: idx for idx, m in enumerate(window, start=1)}
 
     def _fmt(items: list[tuple[int, ChatMessage]]) -> str:
-        if numbered:
-            return "\n".join(f"[#{idx}] {m.rendered}" for idx, m in items)
-        return "\n".join(m.rendered for _, m in items)
+        lines = []
+        for idx, m in items:
+            prefix = f"[#{idx}] " if numbered else ""
+            if numbered and m.reply_to in positions:
+                prefix += f"[接 #{positions[m.reply_to]}] "
+            elif m.directed_elsewhere:
+                prefix += "[在和别人说话] "
+            lines.append(prefix + m.rendered[:420])
+        return "\n".join(lines)
 
     parts: list[str] = []
     if background:
@@ -179,9 +204,12 @@ class Planner:
     ) -> tuple[PlanDecision, int]:
         window = recent_messages[-25:]
         partitioned_chat = format_partitioned_chat(window, numbered=True)
-        jargon_hits = self.workspace.match_jargon_in_text(partitioned_chat)
+        focus = focus_message(window, addressed_to_self)
+        _, fresh = split_context_window(window)
+        topic = [m.text for _, m in fresh if not m.directed_elsewhere]
+        jargon_hits = self.workspace.match_jargon_in_text("\n".join(topic + [focus.text]))
         habits_text = self.workspace.render_habits()
-        recent_daily = self.workspace.render_recent_daily(days=2, max_items_per_day=5)
+        recent_daily = self.workspace.turn_daily(focus.text, cold=is_cold_chat)
 
         user_parts = [
             f"[当前北京时间] {format_cst_now()}",
@@ -189,6 +217,11 @@ class Planner:
             f"[你的近期活跃度] {summarize_self_activity(window)}",
             f"[是否允许本次再触发 lookup] {'是' if allow_lookup else '否（已查过一次，请直接决定 ignore / wait / reply）'}",
         ]
+        if addressed_to_self:
+            user_parts.append(f"[本轮直接找你的是 #{window.index(focus) + 1}] 只接这位的话，同一人的补充也一起看。")
+        tone = tone_hint(window, focus)
+        if tone and not is_cold_chat:
+            user_parts.append(f"[这一轮的分寸] {tone}")
         if is_cold_chat:
             cold_lines = [
                 "[冷场主动冒泡机会] 群里已经安静一阵子了（低频破冰，每天最多 2 次，此时豁免「只接最后一条旧消息/遇旧斗图选 ignore」的常规限制）。",

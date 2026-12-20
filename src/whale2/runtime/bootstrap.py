@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from whale2.brain.agent import WhaleAgent
@@ -9,12 +10,13 @@ from whale2.brain.planner import Planner
 from whale2.brain.replyer import Replyer
 from whale2.brain.single_hop import SingleHopBrain
 from whale2.brain.sleep import SleepConsolidator
-from whale2.channel.onebot11 import OneBot11Client
+from whale2.channel.onebot11 import ChannelAdapter, OneBot11Client
 from whale2.config import Settings, load_settings
 from whale2.llm import OpenAICompatClient
 from whale2.memory.life import LifeController
 from whale2.memory.store import L0Store
 from whale2.memory.workspace import MemoryWorkspace
+from whale2.runtime.guards import PeerBotGuard
 from whale2.runtime.lock import InstanceLockError, SingleInstanceLock
 from whale2.tools.checkin import BreezeCheckinClient
 from whale2.tools.link import LinkSummaryCache
@@ -27,6 +29,15 @@ if TYPE_CHECKING:
     from whale2.runtime.runner import BrainProtocol, WhaleRuntime
 
 
+def build_channel(settings: Settings) -> ChannelAdapter:
+    return OneBot11Client(
+        settings.onebot_ws_url,
+        self_id=settings.self_id,
+        access_token=settings.onebot_access_token,
+        target_group_id=settings.group_id,
+    )
+
+
 def build_runtime(
     settings: Settings,
     *,
@@ -35,11 +46,16 @@ def build_runtime(
     """装配单进程全部组件并返回可运行的 WhaleRuntime 与待关闭资源句柄。"""
     from whale2.runtime.runner import WhaleRuntime
 
+    channel = build_channel(settings)
     workspace = MemoryWorkspace(settings.workspace_dir)
     workspace.ensure_initialized()
     life = LifeController(settings.workspace_dir / "life_state.json")
     l0 = L0Store(settings.l0_db_path)
-    lookup = LookupService(workspace, l0, web_enabled=settings.web_lookup_enabled)
+    peers = PeerBotGuard(
+        settings.peer_bot_names | settings.silent_peer_bot_names,
+        settings.peer_bot_ids | settings.silent_peer_bot_ids,
+    )
+    lookup = LookupService(workspace, l0, web_enabled=settings.web_lookup_enabled, is_peer=peers.is_peer_bot)
     llm = OpenAICompatClient(
         base_url=settings.llm_base_url,
         api_key=settings.llm_api_key,
@@ -91,8 +107,9 @@ def build_runtime(
         life,
         model=settings.sleep_model,
         disable_thinking=True,
-        peer_bot_ids=settings.peer_bot_ids,
-        peer_bot_names=settings.peer_bot_names,
+        peer_bot_ids=peers.peer_bot_ids,
+        peer_bot_names=peers.peer_bot_names,
+        store=l0,
     )
     vision = VisionCache(
         settings.l0_db_path,
@@ -115,12 +132,6 @@ def build_runtime(
         settings.workspace_dir / "STICKERS",
         cooldown_seconds=300.0,
         probability=0.45,
-    )
-    channel = OneBot11Client(
-        settings.onebot_ws_url,
-        self_id=settings.self_id,
-        access_token=settings.onebot_access_token,
-        target_group_id=settings.group_id,
     )
     runtime = WhaleRuntime(
         settings,
@@ -167,9 +178,8 @@ def install_windows_proactor_exception_filter(loop: asyncio.AbstractEventLoop) -
     loop.set_exception_handler(_handler)
 
 
-async def _async_main() -> None:
+async def run_configured(settings: Settings, on_ready: Callable[[WhaleRuntime], None] | None = None) -> None:
     install_windows_proactor_exception_filter(asyncio.get_running_loop())
-    settings = load_settings()
     lock = SingleInstanceLock(settings.pid_lock_path)
     lock.acquire()
     runtime: WhaleRuntime | None = None
@@ -178,6 +188,8 @@ async def _async_main() -> None:
     vision: VisionCache | None = None
     try:
         runtime, llm, l0, vision = build_runtime(settings, instance_lock=lock)
+        if on_ready is not None:
+            on_ready(runtime)
         await runtime.run_forever()
     finally:
         if runtime is not None:
@@ -195,7 +207,7 @@ async def _async_main() -> None:
 
 def main() -> None:
     try:
-        asyncio.run(_async_main())
+        asyncio.run(run_configured(load_settings()))
     except InstanceLockError as exc:
         print(f"[whale2] {exc}", file=sys.stderr, flush=True)
         sys.exit(1)

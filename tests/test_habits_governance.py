@@ -247,7 +247,7 @@ def test_feedback_sensor_90s_quoted_and_followup_correction_without_false_positi
     # 2. GroupContext 端到端捕获测试（0 LLM 调用）
     ws = MemoryWorkspace(tmp_path / "ws")
     l0 = L0Store(":memory:")
-    settings = Settings(shadow_log_path=tmp_path / "shadow.jsonl")
+    settings = Settings(_env_file=None, shadow_log_path=tmp_path / "shadow.jsonl")
     ctx = GroupContext(settings, l0, workspace=ws)
 
     base_ms = 1_796_200_000_000
@@ -295,6 +295,7 @@ async def test_owner_private_habit_approval_manual_add_and_sleep_morning_notice(
     )
     l0 = L0Store(":memory:")
     settings = Settings(
+        _env_file=None,
         owner_ids="10002",
         shadow_log_path=tmp_path / "shadow.jsonl",
         snapshots_dir=tmp_path / "snaps",
