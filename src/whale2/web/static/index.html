@@ -2362,7 +2362,10 @@
         const badgeCls = act === "reply" ? "ok" : act === "wait" ? "warn" : "neutral";
         const tsShort = String(item.ts || "").replace("T", " ").slice(5, 19);
         const replyPreview = item.reply ? `🐋 ${item.reply}` : (item.reason ? `（${item.reason}）` : "（静默旁听）");
+        const VIBE_LABELS = { absurd: "抽象", playful: "互损", warm: "走心", hype: "捧场" };
+        const vibeText = item.vibe ? VIBE_LABELS[String(item.vibe).toLowerCase()] : "";
         const flags = [
+          vibeText ? `<span class="pill accent">${esc(vibeText)}</span>` : "",
           item.cold_chat ? '<span class="pill accent">冷场</span>' : "",
           item.lookup ? '<span class="pill accent">查梗</span>' : "",
           item.reply_to ? '<span class="pill neutral">引用</span>' : "",

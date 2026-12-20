@@ -104,7 +104,7 @@ class WhaleRuntime:
             LocalWebConsole(self.ctx) if self.settings.web_console_enabled else None
         )
 
-        self.media = MediaEnricher(channel, vision=vision, link_cache=link_cache)
+        self.media = MediaEnricher(channel, vision=vision, link_cache=link_cache, sticker_picker=sticker_picker)
         self.delivery = DeliveryPipeline(self.ctx, channel, sticker_picker=sticker_picker)
         self.owner_router = OwnerCommandRouter(
             self.ctx, channel, run_manual_sleep=lambda: self.scheduler.run_manual_sleep()

@@ -16,6 +16,7 @@ _ROOT_MANAGED_FILES = (
     "SOUL.md",
     "GROUP.md",
     "JARGON.md",
+    "STYLE_EXAMPLES.md",
     "HABITS.md",
     "HABITS_PENDING.md",
     "FEEDBACK_LOG.md",

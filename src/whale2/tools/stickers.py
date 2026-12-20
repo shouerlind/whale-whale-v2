@@ -1,10 +1,65 @@
 from __future__ import annotations
 
+import io
 import json
 import random
 import re
 import time
 from pathlib import Path
+from typing import Any
+
+from PIL import Image, UnidentifiedImageError
+
+from whale2.brain.conversation import ChatVibe, parse_vibe
+from whale2.memory.store import tokenize_for_fts
+
+_MAX_STOLEN_BYTES = int(2.5 * 1024 * 1024)
+_MIN_SIDE_PX = 64
+_MAX_SIDE_PX = 1600
+_MAX_ASPECT_RATIO = 2.4
+
+_MIME_EXT: dict[str, str] = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+}
+_PIL_FMT_EXT: dict[str, str] = {
+    "PNG": ".png",
+    "JPEG": ".jpg",
+    "GIF": ".gif",
+    "WEBP": ".webp",
+}
+
+# 严格拒绝偷取隐私照、截图、二维码、报错/代码图与账单
+_NON_MEME_SUMMARY_RE = re.compile(
+    r"截图|聊天记录|二维码|收款码|付款码|账单|发票|身份证|证件|自拍|实拍|风景|美食|外卖|"
+    r"代码|报错|终端|桌面|网页|成绩单|课表|订单|通知|海报|照片|合影|风景照"
+)
+# 正向表情包/梗图线索（GIF 动图默认放行基础门槛）
+_MEME_SUMMARY_RE = re.compile(
+    r"表情包|梗图|熊猫头|猫猫|小猫|猫|狗头|柴犬|动漫|卡通|漫画|贴纸|配文|字样|"
+    r"吐槽|嘲讽|无语|破防|绷不住|笑|哭|滑稽|摆烂|震惊|疑问|委屈|得意|鄙视|点赞|"
+    r"阴阳|吃瓜|摸鱼|崩溃|可爱|抱抱|安慰|加油|离谱|发癫|摊手|问号|哈哈"
+)
+_QUOTED_CAPTION_RE = re.compile(r"[「『“\"]([^」』”\"]{2,14})[」』”\"]")
+
+# 从视觉摘要里零成本提炼结构化情绪标签与适配频道
+_TAG_RULES: tuple[tuple[str, tuple[str, ...], tuple[ChatVibe, ...]], ...] = (
+    ("无语", ("无语", "摊手", "翻白眼", "冷漠", "沉默", "嫌弃"), (ChatVibe.ABSURD, ChatVibe.PLAYFUL, ChatVibe.CASUAL)),
+    ("嘲讽", ("嘲讽", "阴阳", "鄙视", "狗头", "欠揍", "看戏", "笑死", "滑稽"), (ChatVibe.PLAYFUL, ChatVibe.ABSURD)),
+    ("破防", ("破防", "崩溃", "绷不住", "大哭", "裂开", "绝望", "头大"), (ChatVibe.ABSURD, ChatVibe.PLAYFUL)),
+    ("吃瓜", ("吃瓜", "围观", "看戏", "好奇", "暗中观察"), (ChatVibe.CASUAL, ChatVibe.ABSURD)),
+    ("摆烂", ("摆烂", "躺平", "摸鱼", "困", "不想上班", "熬夜", "累"), (ChatVibe.CASUAL, ChatVibe.ABSURD)),
+    ("震惊", ("震惊", "离谱", "问号", "疑问", "懵", "呆住", "逆天"), (ChatVibe.ABSURD, ChatVibe.CASUAL)),
+    ("哈哈", ("哈哈", "大笑", "爆笑", "笑喷", "搞笑", "开心", "沙雕"), (ChatVibe.ABSURD, ChatVibe.HYPE, ChatVibe.CASUAL)),
+    ("委屈", ("委屈", "可怜", "泪目", "求饶", "认怂"), (ChatVibe.PLAYFUL, ChatVibe.CASUAL)),
+    ("得意", ("得意", "嚣张", "叉腰", "酷", "帅", "牛", "点赞", "赞", "恭喜"), (ChatVibe.HYPE, ChatVibe.PLAYFUL)),
+    ("抱抱", ("抱抱", "安慰", "摸摸头", "贴贴", "心疼", "加油", "温暖", "鼓励"), (ChatVibe.WARM, ChatVibe.CASUAL)),
+    ("可爱", ("可爱", "卖萌", "猫猫", "小猫", "贴贴", "比心"), (ChatVibe.CASUAL, ChatVibe.PLAYFUL, ChatVibe.HYPE)),
+)
+_WARM_SAFE_TAGS = frozenset({"抱抱", "安慰", "摸摸头", "加油", "温暖", "鼓励", "心疼", "贴贴", "hug", "comfort", "warm"})
 
 
 def _keyword_matches(keyword: str, lowered_text: str) -> bool:
@@ -23,11 +78,72 @@ def _keyword_matches(keyword: str, lowered_text: str) -> bool:
     return keyword in lowered_text
 
 
+def extract_meme_metadata(summary: str) -> tuple[list[str], list[str], str]:
+    """从视觉模型的一句话摘要零成本提取 (tags, vibes, mood)。"""
+    clean = " ".join((summary or "").split()).strip()
+    tags: list[str] = []
+    vibes: list[str] = []
+
+    for canonical_tag, cues, matched_vibes in _TAG_RULES:
+        if any(cue in clean for cue in cues):
+            if canonical_tag not in tags:
+                tags.append(canonical_tag)
+            for cue in cues:
+                if cue in clean and cue not in tags and len(tags) < 10:
+                    tags.append(cue)
+            for v in matched_vibes:
+                if v.value not in vibes:
+                    vibes.append(v.value)
+
+    # 提取图内被视觉模型引出的短配文（如配文「已老实」「就这？」）
+    for m in _QUOTED_CAPTION_RE.finditer(clean):
+        phrase = m.group(1).strip().lower()
+        if 2 <= len(phrase) <= 10 and phrase not in tags and len(tags) < 12:
+            tags.append(phrase)
+
+    if not vibes:
+        vibes = [ChatVibe.ABSURD.value, ChatVibe.CASUAL.value]
+    mood = vibes[0]
+    return tags, vibes, mood
+
+
+def _validate_meme_image(raw_bytes: bytes, mime: str, summary: str) -> str | None:
+    """
+    严格判断一张群图是不是适合「偷图收录」的表情包/梗图：
+    - 严禁收录隐私照片、截图、二维码、账单、代码报错、超大原图与长截图；
+    - 通过校验后返回规范扩展名（.png/.jpg/.gif/.webp），否则返回 None。
+    """
+    if not raw_bytes or len(raw_bytes) > _MAX_STOLEN_BYTES:
+        return None
+    clean_summary = " ".join((summary or "").split()).strip()
+    if not clean_summary or _NON_MEME_SUMMARY_RE.search(clean_summary):
+        return None
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            fmt = (img.format or "").upper()
+            width, height = img.size
+            is_animated = bool(getattr(img, "is_animated", False))
+    except (UnidentifiedImageError, OSError, ValueError):
+        return None
+
+    ext = _PIL_FMT_EXT.get(fmt) or _MIME_EXT.get((mime or "").lower())
+    if not ext:
+        return None
+    if min(width, height) < _MIN_SIDE_PX or max(width, height) > _MAX_SIDE_PX:
+        return None
+    if (max(width, height) / max(1, min(width, height))) > _MAX_ASPECT_RATIO:
+        return None
+    if not is_animated and fmt != "GIF" and not _MEME_SUMMARY_RE.search(clean_summary):
+        return None
+    return ext
+
+
 class StickerPicker:
     """
-    轻量本地表情包库：只读 workspace/STICKERS/ 目录与 index.json，
-    按关键词 / 情绪标签打分匹配并在高分候选中随机抽一张（避免每次发同一张）；
-    带冷却与可选触发概率，绝不刷图。
+    轻量本地表情包库 + 群内偷图斗图引擎：
+    - 读写 workspace/STICKERS/index.json（完全兼容手工条目，同时支持自动偷图归档到 stolen/）；
+    - 按关键词 + 氛围频道（ChatVibe）+ 梗义摘要 + 群内高频度打分反手斗图；
+    - 走心频道（WARM）严格禁发嘲讽/抽象图；带冷却与概率开关，绝不刷图。
     """
 
     def __init__(
@@ -36,16 +152,19 @@ class StickerPicker:
         cooldown_seconds: float = 300.0,
         *,
         probability: float = 1.0,
+        max_stolen: int = 80,
     ) -> None:
         self.stickers_dir = Path(stickers_dir)
         self.cooldown_seconds = max(0.0, float(cooldown_seconds))
         self.probability = max(0.0, min(1.0, float(probability)))
-        self._index: list[dict[str, object]] = []
+        self.max_stolen = max(10, int(max_stolen))
+        self._index: list[dict[str, Any]] = []
         self._last_sent_at: float | None = None
         self._last_picked_path: Path | None = None
         self._load_index()
 
     def _load_index(self) -> None:
+        self._index.clear()
         index_path = self.stickers_dir / "index.json"
         if not index_path.exists():
             return
@@ -77,41 +196,191 @@ class StickerPicker:
                 tags = [tags]
             mood = str(item.get("mood") or "").strip().lower()
             clean_tags = [str(tag).strip().lower() for tag in tags if str(tag).strip()]
-            self._index.append({"path": path, "tags": clean_tags, "mood": mood})
+            raw_vibes = item.get("vibes") or []
+            if isinstance(raw_vibes, str):
+                raw_vibes = [raw_vibes]
+            vibes = [parse_vibe(v).value for v in raw_vibes if str(v).strip()]
+            self._index.append(
+                {
+                    "filename": filename.replace("\\", "/"),
+                    "path": path,
+                    "tags": clean_tags,
+                    "mood": mood,
+                    "vibes": vibes,
+                    "caption": str(item.get("caption") or "").strip(),
+                    "source": str(item.get("source") or "manual").strip(),
+                    "sha256": str(item.get("sha256") or "").strip(),
+                    "seen_count": max(1, int(item.get("seen_count") or 1)),
+                    "added_at": float(item.get("added_at") or 0.0),
+                }
+            )
+
+    def _save_index(self) -> None:
+        self.stickers_dir.mkdir(parents=True, exist_ok=True)
+        serialized: list[dict[str, Any]] = []
+        for item in self._index:
+            row: dict[str, Any] = {
+                "filename": item["filename"],
+                "tags": list(item["tags"]),
+                "mood": item["mood"],
+            }
+            if item.get("vibes"):
+                row["vibes"] = list(item["vibes"])
+            if item.get("caption"):
+                row["caption"] = item["caption"]
+            if item.get("source") and item["source"] != "manual":
+                row["source"] = item["source"]
+            if item.get("sha256"):
+                row["sha256"] = item["sha256"]
+            if int(item.get("seen_count") or 1) > 1:
+                row["seen_count"] = int(item["seen_count"])
+            if item.get("added_at"):
+                row["added_at"] = round(float(item["added_at"]), 1)
+            serialized.append(row)
+        index_path = self.stickers_dir / "index.json"
+        index_path.write_text(
+            json.dumps(serialized, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+    def _prune_stolen(self) -> None:
+        stolen = [it for it in self._index if it.get("source") == "stolen"]
+        if len(stolen) <= self.max_stolen:
+            return
+        # 优先淘汰出现次数少且最久远的偷图，绝不碰用户手工收藏的表情包
+        stolen_sorted = sorted(
+            stolen,
+            key=lambda it: (int(it.get("seen_count") or 1), float(it.get("added_at") or 0.0)),
+        )
+        to_drop = stolen_sorted[: len(stolen) - self.max_stolen]
+        drop_ids = {id(it) for it in to_drop}
+        for it in to_drop:
+            try:
+                Path(it["path"]).unlink(missing_ok=True)
+            except OSError:
+                pass
+        self._index = [it for it in self._index if id(it) not in drop_ids]
+
+    def collect_meme(
+        self,
+        raw_bytes: bytes,
+        *,
+        mime: str,
+        sha256_hex: str,
+        summary: str,
+    ) -> Path | None:
+        """
+        自动偷图并记下梗义：
+        - 通过安全尺寸与非隐私摘要校验后，按内容哈希归档到 workspace/STICKERS/stolen/；
+        - 群友重复发同一张神图时只递增 seen_count，不重复落盘。
+        """
+        ext = _validate_meme_image(raw_bytes, mime, summary)
+        if ext is None:
+            return None
+        tags, vibes, mood = extract_meme_metadata(summary)
+        if not tags:
+            return None
+
+        short_hash = (sha256_hex or "")[:16].lower()
+        for item in self._index:
+            if short_hash and item.get("sha256") == short_hash:
+                item["seen_count"] = int(item.get("seen_count") or 1) + 1
+                item["added_at"] = time.time()
+                self._save_index()
+                return item["path"]
+
+        rel_name = f"stolen/meme_{short_hash or int(time.time() * 1000)}{ext}"
+        target = self.stickers_dir / rel_name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(raw_bytes)
+
+        self._index.append(
+            {
+                "filename": rel_name,
+                "path": target,
+                "tags": [t.lower() for t in tags],
+                "mood": mood,
+                "vibes": vibes,
+                "caption": " ".join(summary.split())[:100],
+                "source": "stolen",
+                "sha256": short_hash,
+                "seen_count": 1,
+                "added_at": time.time(),
+            }
+        )
+        self._prune_stolen()
+        self._save_index()
+        return target
 
     def __len__(self) -> int:
         return len(self._index)
+
+    @staticmethod
+    def _is_warm_safe(item: dict[str, Any]) -> bool:
+        vibes = set(item.get("vibes") or [])
+        if ChatVibe.WARM.value in vibes:
+            return True
+        mood = str(item.get("mood") or "").lower()
+        tags = {str(t).lower() for t in (item.get("tags") or [])}
+        return mood in _WARM_SAFE_TAGS or bool(tags & _WARM_SAFE_TAGS)
 
     def pick(
         self,
         context_text: str,
         *,
+        vibe: ChatVibe | str | None = None,
+        trigger_text: str = "",
         now: float | None = None,
         rng_val: float | None = None,
     ) -> Path | None:
-        """按标签命中打分随机选图；冷却期内、未命中或未中概率一律返回 None。"""
+        """按标签、频道与群内高频度打分选图；冷却期内、未命中或未中概率一律返回 None。"""
         if not self._index:
             return None
         current = time.monotonic() if now is None else now
         if self._last_sent_at is not None and (current - self._last_sent_at) < self.cooldown_seconds:
             return None
-        lowered = (context_text or "").lower()
+        combined = " ".join(part for part in (context_text or "", trigger_text or "") if part).strip()
+        lowered = combined.lower()
         if not lowered:
             return None
 
-        best_score = 0
+        active_vibe = parse_vibe(vibe) if vibe is not None else None
+        q_tokens = set(tokenize_for_fts(combined, max_tokens=32).split()) if combined else set()
+
+        best_score = 0.0
         best_paths: list[Path] = []
         for item in self._index:
-            tags = [str(tag) for tag in item["tags"]]  # type: ignore[index]
+            # 走心频道严格禁发嘲讽/抽象表情包
+            if active_vibe == ChatVibe.WARM and not self._is_warm_safe(item):
+                continue
+
+            tags = [str(tag) for tag in item["tags"]]
             mood = str(item["mood"])
             # mood 仅作内部情绪分类，只有未配置任何 tags 时才兜底参与匹配，避免英文 mood 误伤正文
             candidates = list(dict.fromkeys(tags)) if tags else ([mood] if mood else [])
             hits = [c for c in candidates if _keyword_matches(c, lowered)]
-            if not hits:
+
+            caption = str(item.get("caption") or "")
+            caption_bonus = 0.0
+            if not hits and caption and q_tokens:
+                c_tokens = set(tokenize_for_fts(caption, max_tokens=24).split())
+                shared = len(q_tokens & c_tokens)
+                if shared >= 2:
+                    caption_bonus = float(shared) * 1.2
+
+            if not hits and caption_bonus <= 0.0:
                 continue
+
             # 命中越多、关键词越具体（字数越长），优先级越高
-            score = sum(max(1, len(h)) for h in hits)
-            path: Path = item["path"]  # type: ignore[assignment]
+            score = float(sum(max(1, len(h)) for h in hits)) + caption_bonus
+            vibes = set(item.get("vibes") or [])
+            if active_vibe is not None and active_vibe.value in vibes:
+                score += 2.5
+            seen_count = int(item.get("seen_count") or 1)
+            if seen_count > 1:
+                score += min(2.0, 0.5 * (seen_count - 1))
+
+            path: Path = item["path"]
             if score > best_score:
                 best_score = score
                 best_paths = [path]

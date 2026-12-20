@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 
-from whale2.brain.conversation import STYLE_GUIDE
+from whale2.brain.conversation import STYLE_GUIDE, ChatVibe, VIBE_PLAYBOOK, vibe_temperature
 from whale2.brain.planner import format_cst_now, format_partitioned_chat
 from whale2.legacy_db import ChatMessage
 from whale2.llm import LLMClient
@@ -116,6 +116,9 @@ class Replyer:
         recent_messages: list[ChatMessage],
         *,
         angle: str,
+        vibe: ChatVibe = ChatVibe.CASUAL,
+        vibe_directive: str | None = None,
+        style_examples: str | None = None,
         lookup_context: str | None = None,
         life_hint: str | None = None,
         reply_to_target: str | None = None,
@@ -161,6 +164,11 @@ class Replyer:
                 "[语音条提示] 对方明确想听你发语音，系统会自动把你这句话合成语音发出；"
                 "请直接自然说一句 6–18 字的软糯短话，不要说「发不了语音/害羞不发」。"
             )
+        effective_directive = vibe_directive if vibe_directive is not None else VIBE_PLAYBOOK.get(vibe, "")
+        if effective_directive and not is_cold_chat:
+            user_parts.append(f"[本轮对话频道与分寸]\n{effective_directive}")
+        if style_examples and not is_cold_chat:
+            user_parts.append(style_examples)
         if angle:
             user_parts.append(f"[你想接话的角度]\n{angle}")
         if is_cold_chat:
@@ -180,7 +188,7 @@ class Replyer:
                 {"role": "user", "content": "\n\n".join(user_parts)},
             ],
             model=self.model,
-            temperature=0.82,
+            temperature=vibe_temperature(vibe),
             max_tokens=140,
             disable_thinking=self.disable_thinking,
             json_mode=False,

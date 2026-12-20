@@ -51,6 +51,8 @@ def record_turn_decision(
         "replyer_ms": result.replyer_ms,
         "latest_input": latest_input,
     }
+    if result.decision.action.value == "reply":
+        entry["vibe"] = result.decision.vibe.value
     if cold_chat:
         entry["cold_chat"] = True
     else:
@@ -89,8 +91,13 @@ def record_turn_decision(
                 flush=True,
             )
     elif result.reply and not stale:
+        vibe_tag = (
+            f"[{result.decision.vibe.value.upper()}]"
+            if result.decision.vibe.value != "casual"
+            else ""
+        )
         print(
-            f"[{mode_tag}][REPLY] ({result.planner_ms + result.replyer_ms}ms) "
+            f"[{mode_tag}][REPLY]{vibe_tag} ({result.planner_ms + result.replyer_ms}ms) "
             f"<- {latest_input}\n         -> {result.reply}",
             flush=True,
         )
@@ -207,12 +214,17 @@ class DeliveryPipeline:
             self._remember_sent(msg_id, seg, quote)
 
         if self._can_send() and self.sticker_picker is not None:
-            sticker = self.sticker_picker.pick(reply)
+            sticker = self.sticker_picker.pick(
+                reply,
+                vibe=result.decision.vibe,
+                trigger_text=trigger_text,
+            )
             if sticker is not None:
                 try:
                     msg_id = await self.channel.send_group_image(self.ctx.group_id, sticker)
                     sent_sticker = sticker.name
                     self._remember_sent(msg_id, "[表情包]", None)
+                    print(f"[media] 反手斗图：{sticker.name}", flush=True)
                 except Exception as exc:
                     if _is_qq_offline_error(exc):
                         self.ctx.health.record_qq_online_status(online=False, detail=str(exc))

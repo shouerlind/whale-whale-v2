@@ -204,6 +204,23 @@ class MemoryWorkspace:
     def write_person(self, user_id: str, markdown_card: str) -> None:
         self._person_path(user_id).write_text(markdown_card.strip() + "\n", encoding="utf-8")
 
+    def extract_person_boundary(self, user_id: str) -> str:
+        """从 PEOPLE/<uid>.md 提取置顶的「相处尺度：...」条目（供语气路由与互损安全护栏读取）。"""
+        if not user_id:
+            return ""
+        card = self.read_person(user_id)
+        if not card:
+            return ""
+        for raw_line in card.splitlines():
+            line = raw_line.strip()
+            if not line.startswith("-"):
+                continue
+            body = line.lstrip("-•* ").strip()
+            for prefix in ("相处尺度：", "相处尺度:", "互动尺度：", "互动尺度:"):
+                if body.startswith(prefix):
+                    return body[len(prefix) :].strip()
+        return ""
+
     def render_active_people(self, user_ids: Iterable[str], max_people: int = 6) -> str:
         """只动态拼装当场在说话的群友卡片，保持热路径精简。"""
         cards: list[str] = []

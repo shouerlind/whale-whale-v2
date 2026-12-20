@@ -1,6 +1,6 @@
 ﻿param(
     [Parameter(Position = 0)]
-    [ValidateSet("sync", "test", "extract", "eval", "regress", "sleep", "warmup", "run", "import-legacy", "stats", "checkin", "gui", "app", "package", "shortcut")]
+    [ValidateSet("sync", "test", "extract", "eval", "regress", "sleep", "warmup", "mine-style", "run", "import-legacy", "stats", "checkin", "gui", "app", "package", "shortcut")]
     [string]$Task = "test",
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]]$ExtraArgs
@@ -68,6 +68,7 @@ try {
         "regress" { & $PythonExe -m whale2.eval.regression @ExtraArgs }
         "sleep" { & $PythonExe -m whale2.eval.run_sleep @ExtraArgs }
         "warmup" { & $PythonExe -m whale2.eval.warmup_memory @ExtraArgs }
+        "mine-style" { & $PythonExe -m whale2.brain.examples @ExtraArgs }
         "run" { & $PythonExe -m whale2.runtime.runner @ExtraArgs }
         "import-legacy" { & $PythonExe -m whale2.eval.import_legacy @ExtraArgs }
         "stats" { & $PythonExe -m whale2.eval.stats @ExtraArgs }

@@ -3,7 +3,13 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from whale2.brain.conversation import focus_message, group_context, quiet_reason
+from whale2.brain.conversation import (
+    focus_message,
+    group_context,
+    quiet_reason,
+    resolve_effective_vibe,
+)
+from whale2.brain.examples import render_style_examples, select_style_examples
 from whale2.brain.planner import PlanAction, PlanDecision, Planner, history_cutoff, lookup_speaker
 from whale2.brain.replyer import Replyer, is_repetitive_reply, strip_echoed_prefix
 from whale2.legacy_db import ChatMessage
@@ -209,18 +215,54 @@ class WhaleAgent:
         quote_target = target if target is not window[-1] and _is_quotable_msg_id(target.msg_id) else None
         reply_to_msg_id = quote_target.msg_id if quote_target is not None else None
 
-        # 6. 生成自然回复（对方点名要听语音且语音功能开启时，告诉表达器不要嘴硬说发不了）
+        # 6. 结合人物卡「相处尺度」与安全底线收敛最终对话频道，再交给表达器生成回复
+        person_boundary = (
+            self.replyer.workspace.extract_person_boundary(target.user_id)
+            if not target.is_self
+            else ""
+        )
+        effective_vibe, vibe_directive = resolve_effective_vibe(
+            decision.vibe,
+            window,
+            target,
+            person_boundary=person_boundary,
+            cold=is_cold_chat,
+        )
+        decision.vibe = effective_vibe
+        style_examples = (
+            ""
+            if is_cold_chat
+            else render_style_examples(
+                select_style_examples(
+                    self.replyer.workspace,
+                    vibe=effective_vibe,
+                    query_text=latest_text,
+                    max_items=3,
+                ),
+                vibe=effective_vibe,
+            )
+        )
+
         voice_requested = (
             self.voice_enabled and addressed_to_self and is_voice_request(latest_text)
         )
         reply, replyer_ms = await self.replyer.generate(
             recent_messages,
             angle=decision.angle,
+            vibe=effective_vibe,
+            vibe_directive=vibe_directive,
+            style_examples=style_examples or None,
             lookup_context=lookup_result.summary if lookup_result else None,
             life_hint=life_hint,
             reply_to_target=quote_target.rendered if quote_target is not None else None,
             target=target,
-            social_context="" if is_cold_chat else group_context(window, target, self.lookup, before_ts_ms=cutoff),
+            social_context=(
+                ""
+                if is_cold_chat
+                else group_context(
+                    window, target, self.lookup, before_ts_ms=cutoff, vibe=effective_vibe
+                )
+            ),
             voice_requested=voice_requested,
             is_cold_chat=is_cold_chat,
         )

@@ -2,9 +2,9 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
-from whale2.brain.conversation import focus_message, tone_hint
+from whale2.brain.conversation import ChatVibe, focus_message, parse_vibe, tone_hint
 from whale2.legacy_db import ChatMessage
 from whale2.llm import LLMClient, extract_json_object
 from whale2.memory.workspace import MemoryWorkspace
@@ -31,11 +31,17 @@ class PlanDecision(BaseModel):
     action: PlanAction = PlanAction.IGNORE
     reason: str = ""
     angle: str = ""  # 若 reply，简述切入点（一句短话，不是草稿）
+    vibe: ChatVibe = ChatVibe.CASUAL  # 若 reply，本轮氛围频道（casual/absurd/playful/warm/hype）
     lookup_query: str = ""  # 若 lookup，要查的词条或历史关键词
     prefer_history: bool = False  # lookup 时是否偏向翻群聊历史原话
     lookup_speaker_index: int | None = None
     confidence: float = Field(default=0.5, ge=0.0, le=1.0)
     reply_to_index: int | None = None  # 仅当明确回复较早某条时填短序号；顺着最后一条聊填 null
+
+    @field_validator("vibe", mode="before")
+    @classmethod
+    def _coerce_vibe(cls, value: object) -> ChatVibe:
+        return parse_vibe(value)
 
 
 PLANNER_SYSTEM_PROMPT = """你是熟人 QQ 小群里的活人群友「鲸鲸」的注意力决策器（Planner）。
@@ -45,6 +51,13 @@ PLANNER_SYSTEM_PROMPT = """你是熟人 QQ 小群里的活人群友「鲸鲸」�
 - action: 只能是 "ignore" | "wait" | "lookup" | "reply" 之一
 - reason: 18 字以内的中文判断理由
 - angle: 若 action=="reply"，写一句 24 字以内的具体切入角度，必须点明你要接的是[刚才新冒出来的消息]里的哪件事/哪张图（不要写完整台词，不要回头接旧梗，不要往自己上课/吃饭上硬拐）；否则空字符串
+- vibe: 若 action=="reply"，选最贴合此刻语境的频道，只能是 "casual" | "absurd" | "playful" | "warm" | "hype" 之一：
+  * "casual"：普通闲聊或正常问话
+  * "absurd"：群里在抽象发癫、玩梗、起哄，适合把荒唐前提当真或一本正经胡说八道
+  * "playful"：熟人递梗互损、斗嘴、作死或轻轻回撩（须尊重[对象相处尺度]，对方标明偏温和/禁损时不要选 playful）
+  * "warm"：对方在认真倾诉、低落、焦虑、自嘲掩饰难受（哪怕句尾带「哈哈」），需要停梗站在他这边
+  * "hype"：对方晒好消息、出货、上岸、得意事，适合精准夸细节跟着高兴
+  非 reply 时填 "casual"
 - lookup_query: 若 action=="lookup"，**只写 1 个 2–10 字的核心词条/专有名词/缩写**（如 "丝之歌"、"反重力"、"agy"），严禁用空格拼长搜索短语，严禁查激活码/乱码/链接；否则空字符串
 - prefer_history: 布尔值，想翻群里以前谁说过这个词/事则 true，想查外部梗/软件/百科则 false
 - lookup_speaker_index: 只在需要特定群友以前说过的原话时，填该群友本次发言的短序号（如问「我上次说的」就填提问者那条），其他情况填 null
@@ -219,6 +232,9 @@ class Planner:
         ]
         if addressed_to_self:
             user_parts.append(f"[本轮直接找你的是 #{window.index(focus) + 1}] 只接这位的话，同一人的补充也一起看。")
+        person_boundary = self.workspace.extract_person_boundary(focus.user_id) if not focus.is_self else ""
+        if person_boundary and not is_cold_chat:
+            user_parts.append(f"[对象相处尺度（决定能否互损/调戏）] {focus.nickname}：{person_boundary}")
         tone = tone_hint(window, focus)
         if tone and not is_cold_chat:
             user_parts.append(f"[这一轮的分寸] {tone}")

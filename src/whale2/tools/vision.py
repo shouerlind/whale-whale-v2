@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import sqlite3
+from collections.abc import Callable
 from pathlib import Path
 
 import httpx
@@ -98,7 +99,13 @@ class VisionCache:
                 (sha256_hex, summary, ts_ms),
             )
 
-    async def describe_url(self, image_url: str, *, ts_ms: int) -> str | None:
+    async def describe_url(
+        self,
+        image_url: str,
+        *,
+        ts_ms: int,
+        on_described: Callable[[bytes, str, str, str], None] | None = None,
+    ) -> str | None:
         if not self.enabled or not image_url.startswith(("http://", "https://")):
             return None
         # 防 SSRF：群图片 URL 来自外部消息，本机/内网地址一律不下载
@@ -128,6 +135,11 @@ class VisionCache:
             digest = hashlib.sha256(raw_bytes).hexdigest()
             cached = self.get_cached(digest)
             if cached:
+                if on_described is not None:
+                    try:
+                        on_described(raw_bytes, mime, digest, cached)
+                    except Exception:
+                        pass
                 return cached
 
             b64 = base64.b64encode(raw_bytes).decode("ascii")
@@ -167,8 +179,14 @@ class VisionCache:
                     llm_resp.json()["choices"][0]["message"].get("content") or ""
                 ).strip()
                 if summary:
-                    self.put_cached(digest, summary[:100], ts_ms)
-                    return summary[:100]
+                    clean_summary = summary[:100]
+                    self.put_cached(digest, clean_summary, ts_ms)
+                    if on_described is not None:
+                        try:
+                            on_described(raw_bytes, mime, digest, clean_summary)
+                        except Exception:
+                            pass
+                    return clean_summary
         except Exception:
             return None
         return None

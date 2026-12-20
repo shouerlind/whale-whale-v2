@@ -1,7 +1,15 @@
 from __future__ import annotations
 
 from whale2.brain.agent import AgentTurnResult, _is_quotable_msg_id, guard_reply, resolve_target
-from whale2.brain.conversation import STYLE_GUIDE, focus_message, group_context, quiet_reason
+from whale2.brain.conversation import (
+    STYLE_GUIDE,
+    ChatVibe,
+    focus_message,
+    group_context,
+    quiet_reason,
+    resolve_effective_vibe,
+)
+from whale2.brain.examples import render_style_examples, select_style_examples
 from whale2.brain.planner import (
     PlanAction, PlanDecision, format_cst_now, format_partitioned_chat, history_cutoff, lookup_speaker,
     summarize_self_activity,
@@ -48,6 +56,7 @@ class SingleHopBrain:
             "{\n"
             '  "action": "ignore" | "wait" | "lookup" | "reply",\n'
             '  "reason": "15字以内判断理由",\n'
+            '  "vibe": "casual" | "absurd" | "playful" | "warm" | "hype",\n'
             '  "lookup_query": "仅 action==lookup 时填1个词条或历史关键词，否则空",\n'
             '  "prefer_history": false,\n'
             '  "lookup_speaker_index": null,\n'
@@ -58,7 +67,8 @@ class SingleHopBrain:
             "1. 被点名就接找你的那句。旁听时只接新话题，已经很活跃或别人在单独对接就 ignore，话头没说完选 wait。\n"
             "2. 遇不懂的新词或群内旧事且想接话时，优先 lookup 后台查，绝不在群里傻乎乎追问「这是什么呀」。\n"
             "3. 只接一个人的话。接较早一条时 reply_to_index 填对应的 # 序号，接最后一句或冷场填 null。\n"
-            "4. 查群聊旧事时 prefer_history 填 true，只查特定发言人时 lookup_speaker_index 填他本次发言的 # 序号。"
+            "4. 查群聊旧事时 prefer_history 填 true，只查特定发言人时 lookup_speaker_index 填他本次发言的 # 序号。\n"
+            "5. 按语境与[对象相处尺度]选择 vibe 并匹配对应口吻：casual(日常) / absurd(抽象把荒唐前提当真) / playful(熟人互损或轻轻回撩，对方禁损时勿选) / warm(对方低落自嘲或倾诉时立刻停梗站在他这边) / hype(跟着高兴夸细节)。"
         )
 
     async def process_turn(
@@ -88,7 +98,28 @@ class SingleHopBrain:
         chat_lines = format_partitioned_chat(window)
         active_uids = [m.user_id for m in [focus, *reversed(window)] if not m.is_self]
         people_cards = self.workspace.render_active_people(active_uids, max_people=5)
-        social = "" if is_cold_chat else group_context(window, focus, self.lookup, before_ts_ms=cutoff)
+        focus_boundary = self.workspace.extract_person_boundary(focus.user_id) if not focus.is_self else ""
+        baseline_vibe, baseline_directive = resolve_effective_vibe(
+            ChatVibe.CASUAL, window, focus, person_boundary=focus_boundary, cold=is_cold_chat
+        )
+        social = (
+            ""
+            if is_cold_chat
+            else group_context(window, focus, self.lookup, before_ts_ms=cutoff, vibe=baseline_vibe)
+        )
+        style_examples = (
+            ""
+            if is_cold_chat
+            else render_style_examples(
+                select_style_examples(
+                    self.workspace,
+                    vibe=baseline_vibe,
+                    query_text=focus.text,
+                    max_items=3,
+                ),
+                vibe=baseline_vibe,
+            )
+        )
         habits = self.workspace.render_habits()
         recent_daily = self.workspace.turn_daily(focus.text, cold=is_cold_chat)
         life_hint = self.life.pull_context_if_asked(
@@ -115,6 +146,10 @@ class SingleHopBrain:
                 parts.append("[冷场主动冒泡机会] 群里安静了一阵，可以自然抛个轻松话头或分享一句近况，不要选 wait。")
             if people_cards:
                 parts.append(f"[在场群友印象]\n{people_cards}")
+            if not is_cold_chat and (focus_boundary or baseline_vibe != ChatVibe.CASUAL):
+                parts.append(f"[本轮频道与相处尺度]\n{baseline_directive}")
+            if style_examples:
+                parts.append(style_examples)
             if recent_daily:
                 parts.append(f"[近两日群聊大事记（仅供跨天记事参考）]\n{recent_daily}")
             if habits:
@@ -163,6 +198,15 @@ class SingleHopBrain:
         if decision.action == PlanAction.LOOKUP or (decision.action == PlanAction.WAIT and is_cold_chat):
             decision = PlanDecision(reason="本轮结束，保持安静")
         target = resolve_target(window, decision, addressed=addressed_to_self, cold=is_cold_chat)
+        if decision.action == PlanAction.REPLY:
+            target_boundary = (
+                self.workspace.extract_person_boundary(target.user_id)
+                if not target.is_self
+                else ""
+            )
+            decision.vibe, _ = resolve_effective_vibe(
+                decision.vibe, window, target, person_boundary=target_boundary, cold=is_cold_chat
+            )
         reply = sanitize_reply(str(data.get("reply") or "")) if decision.action == PlanAction.REPLY else None
         result = AgentTurnResult(
             decision=decision,

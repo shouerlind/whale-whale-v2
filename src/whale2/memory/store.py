@@ -244,6 +244,19 @@ class L0Store:
         fields["is_self"] = bool(row["is_self"])
         return ChatMessage(**fields)
 
+    def recent_messages(self, *, limit: int = 2000) -> list[ChatMessage]:
+        """按时间正序返回最近 limit 条原话，供离线风格挖掘与诊断读取。"""
+        rows = self._con.execute(
+            """
+            SELECT msg_id, ts_ms, user_id, nickname, text, media_summary, is_self, reply_to
+            FROM l0_messages
+            ORDER BY ts_ms DESC, rowid_id DESC
+            LIMIT ?
+            """,
+            (max(1, int(limit)),),
+        ).fetchall()
+        return [self._message(r) for r in reversed(rows)]
+
     def by_id(self, msg_id: str) -> ChatMessage | None:
         row = self._con.execute(
             "SELECT msg_id, ts_ms, user_id, nickname, text, media_summary, is_self, reply_to "

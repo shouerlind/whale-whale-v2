@@ -5,6 +5,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from whale2.brain.conversation import parse_vibe
+from whale2.brain.examples import StyleExample, upsert_style_examples, verify_human_reply
 from whale2.legacy_db import ChatMessage
 from whale2.llm import LLMClient, LLMResponse, extract_json_object
 from whale2.memory.life import LifeController
@@ -21,6 +23,7 @@ SLEEP_SYSTEM_PROMPT = """你是鲸鲸的睡眠期离线记忆整理代理（Slee
     {
       "user_id": "群友id（取方括号里的id，不要填self）",
       "nickname": "常用昵称",
+      "rapport": "可选：有明确互动证据时概括和此人的相处尺度与雷区（如「能互损接抽象，聊工作烦恼时别开玩笑」，不超过32字；无新证据填 空字符串 以保留旧尺度）",
       "merged_notes": ["把该群友已有印象与今日新观察融合去重后的精炼条目，最多保留 8 条，每条不超过32字"]
     }
   ],
@@ -29,6 +32,13 @@ SLEEP_SYSTEM_PROMPT = """你是鲸鲸的睡眠期离线记忆整理代理（Slee
   ],
   "habits_updates": [
     "从[群友原始反馈记录]或本批群聊里群友明确纠正/教导/吐槽[self]的真实互动中提炼出的新建议「情境 → 做法」条目（每条不超过40字，写具体打算采用的做法，不写检讨认错稿；将进入待审队列由主人确认；无明确证据时务必返回 []）"
+  ],
+  "style_examples": [
+    {
+      "vibe": "absurd|playful|warm|hype|casual",
+      "trigger": "引发高光接话的那句真人原话（不超过35字，去掉人名）",
+      "reply": "群友接得最自然/好笑/走心的真人原话（必须摘自本批真人发言，绝不摘[self]且绝不编造，不超过35字）"
+    }
   ]
 }
 
@@ -37,8 +47,16 @@ SLEEP_SYSTEM_PROMPT = """你是鲸鲸的睡眠期离线记忆整理代理（Slee
 2. 人物卡增量更新（Speaker-centered Compaction）：**只输出本批群聊中有实质新观察、新进展的群友**；如果某群友的[已有印象卡]在本批里没有值得新增或修订的新内容，**直接省略，不要把旧卡原样重抄进 people_updates**！需要更新时结合旧卡融合去重，总数严格不超过 8 条；绝不把 A 的事安到 B 头上；忽略只有一两句水话的路人。
 3. 习惯自省（Feedback / Self-Interaction → Pending Habits）：优先从[群友原始反馈记录]提炼；即使没有原始反馈记录，若[本批群聊原话]里出现群友明确纠正、打假、教导或吐槽 `[self]` 发言的真实互动（如指出鲸鲸瞎编、记错事实、复读、插话突兀），也可对照[已有生效相处习惯]和[当前待审习惯]，提炼 0–1 条尚未出现过的新建议写入 habits_updates；写清「遇到什么情境 → 具体怎么做」（如「被问用什么语音合成 → 不确定的技术细节别瞎编，直接说不太清楚」），绝不写「严禁/必须/下次注意」式空洞口号。没有明确纠偏/教导证据时返回 []，切勿硬凑。
 4. 防回环（Anti Recall-loop）：绝对不要把机器人自己念叨的生活琐事（如上课、食堂吃饭、烫嘴）写进长期记忆或大事记。
-5. 重点看明确引用后别人怎么接、当事人是否跟着玩。人物卡可记录双方都乐意的互动方式和明确说过的边界，不因一次自嘲给人贴标签。没有证据就返回 []。
+5. 重点看明确引用后别人怎么接、当事人是否跟着玩。有明确证据时在 rapport 写清此人的相处尺度（比如「能随便互损回撩」「偏好温和别怼」「提某事时别开玩笑」），不因一次自嘲给人乱贴标签；没有新证据时 rapport 留空，系统会自动保留旧卡里的相处尺度。style_examples 只挑本批里群友接得特别地道、好笑或走心的 0–2 组真人原话对（必须原样摘自真人，没有亮点就返回 []）。
 6. JSON 格式铁律：所有字符串值内部严禁出现英文双引号 "，需要引用请一律用中文「」引号。"""
+
+
+def _strip_rapport_prefix(text: str) -> tuple[bool, str]:
+    body = " ".join((text or "").split()).lstrip("-•* ").strip()
+    for prefix in ("相处尺度：", "相处尺度:", "互动尺度：", "互动尺度:"):
+        if body.startswith(prefix):
+            return True, body[len(prefix) :].strip()
+    return False, body
 
 
 def _dedupe_notes(notes: list[str], max_items: int = 8) -> list[str]:
@@ -93,6 +111,7 @@ class SleepReport:
     updated_habits: list[str] = field(default_factory=list)
     pending_habits: list[str] = field(default_factory=list)
     daily_highlights: list[str] = field(default_factory=list)
+    added_style_examples: int = 0
     filtered_loop_messages: int = 0
     batches_run: int = 0
     failed_batches: int = 0
@@ -272,7 +291,7 @@ class SleepConsolidator:
 
                 try:
                     data = extract_json_object(resp.content)
-                    for field_name in ("people_updates", "new_jargon", "daily_highlights", "habits_updates"):
+                    for field_name in ("people_updates", "new_jargon", "daily_highlights", "habits_updates", "style_examples"):
                         if not isinstance(data.get(field_name, []), list):
                             raise ValueError(f"{field_name} 应为数组")
                     break
@@ -322,34 +341,58 @@ class SleepConsolidator:
                 if uid not in speakers or not uid or uid.lower() == "self":
                     continue
                 nick = " ".join((speakers[uid] or uid).split())
+                existing = self.workspace.read_person(uid)
+                old_boundary = self.workspace.extract_person_boundary(uid)
+                old_lines = [
+                    line[2:].strip()
+                    for line in existing.splitlines()
+                    if line.startswith("- ") and not _strip_rapport_prefix(line[2:])[0]
+                ]
+
+                raw_rapport = p.get("rapport")
+                rapport = ""
+                if isinstance(raw_rapport, str):
+                    _, cleaned_rapport = _strip_rapport_prefix(raw_rapport)
+                    if cleaned_rapport and not self.life.is_recall_loop_text(cleaned_rapport):
+                        rapport = cleaned_rapport[:50]
+
                 # 兼容新版 merged_notes 与旧版 notes 字段
                 raw_notes = p.get("merged_notes") or p.get("notes") or []
                 if not isinstance(raw_notes, list):
-                    continue
-                notes = _dedupe_notes(
-                    [" ".join(n.split())[:80] for n in raw_notes if isinstance(n, str) and not self.life.is_recall_loop_text(n)],
-                    max_items=self.max_notes_per_person,
-                )
-                if not notes:
+                    raw_notes = []
+                extracted_notes: list[str] = []
+                for n in raw_notes:
+                    if not isinstance(n, str) or self.life.is_recall_loop_text(n):
+                        continue
+                    is_rap, clean_n = _strip_rapport_prefix(n)
+                    if is_rap:
+                        if clean_n and not rapport:
+                            rapport = clean_n[:50]
+                        continue
+                    if clean_n:
+                        extracted_notes.append(clean_n[:80])
+
+                notes = _dedupe_notes(extracted_notes, max_items=self.max_notes_per_person)
+                final_rapport = rapport or old_boundary
+                if not notes and not rapport:
                     continue
 
-                if p.get("merged_notes"):
+                if p.get("merged_notes") and notes:
                     final_notes = notes
                 else:
-                    existing = self.workspace.read_person(uid)
-                    old_lines = [
-                        line[2:].strip()
-                        for line in existing.splitlines()
-                        if line.startswith("- ")
-                    ]
                     final_notes = _dedupe_notes(
                         old_lines + notes,
                         max_items=self.max_notes_per_person,
                     )
 
+                lines_out: list[str] = []
+                if final_rapport:
+                    lines_out.append(f"- 相处尺度：{final_rapport}")
+                lines_out.extend(f"- {n}" for n in final_notes)
+                if not lines_out:
+                    continue
                 header = f"# {nick}（{uid}）\n\n"
-                body = "\n".join(f"- {n}" for n in final_notes)
-                self.workspace.write_person(uid, header + body)
+                self.workspace.write_person(uid, header + "\n".join(lines_out))
                 if uid not in report.updated_people:
                     report.updated_people.append(uid)
 
@@ -357,6 +400,28 @@ class SleepConsolidator:
                 hl_str = str(hl).strip()
                 if hl_str and not self.life.is_recall_loop_text(hl_str) and hl_str not in report.daily_highlights:
                     report.daily_highlights.append(hl_str)
+
+            raw_examples = data.get("style_examples") or []
+            if raw_examples and batch:
+                human_texts = [m.text for _, m in batch if not m.is_self]
+                verified_examples: list[StyleExample] = []
+                for ex in raw_examples[:3]:
+                    if not isinstance(ex, dict):
+                        continue
+                    trig = " ".join(str(ex.get("trigger") or "").split())[:60]
+                    rep = " ".join(str(ex.get("reply") or "").split())[:60]
+                    if not trig or not rep:
+                        continue
+                    if self.life.is_recall_loop_text(trig) or self.life.is_recall_loop_text(rep):
+                        continue
+                    if not verify_human_reply(rep, human_texts):
+                        continue
+                    verified_examples.append(
+                        StyleExample(vibe=parse_vibe(ex.get("vibe")), trigger=trig, reply=rep)
+                    )
+                if verified_examples:
+                    added_ex = upsert_style_examples(self.workspace, verified_examples)
+                    report.added_style_examples += len(added_ex)
 
             if want_habit_review:
                 raw_habits = data.get("habits_updates") or []
