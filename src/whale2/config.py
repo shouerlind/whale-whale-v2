@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 from pydantic import Field
@@ -57,6 +58,7 @@ class Settings(BaseSettings):
 
     # 群与身份（通过 .env 或「基础设置」页配置，源码绝不硬编码真实群号与 QQ 号）
     group_id: str = ""
+    extra_group_ids: str = ""  # 逗号分隔的副群号（每群独立记忆台与数据库，绝不跨群串台）
     self_id: str = ""
     self_name: str = "鲸鲸"
     bot_nicknames: str = ""  # 逗号分隔的群内其他 bot 昵称关键词
@@ -104,6 +106,42 @@ class Settings(BaseSettings):
     magpie_exe_path: str = ""
     llbot_exe_path: str = ""
     llbot_webui_url: str = "http://127.0.0.1:3081"
+
+    @property
+    def extra_group_id_list(self) -> list[str]:
+        primary = self.group_id.strip()
+        seen: set[str] = {primary} if primary else set()
+        out: list[str] = []
+        for raw in re.split(r"[,，\s]+", self.extra_group_ids):
+            gid = raw.strip()
+            if gid and gid not in seen:
+                seen.add(gid)
+                out.append(gid)
+        return out
+
+    @property
+    def all_group_ids(self) -> list[str]:
+        primary = self.group_id.strip()
+        return ([primary] if primary else []) + self.extra_group_id_list
+
+    def for_group(self, group_id: str) -> Settings:
+        """为指定群生成物理隔离的路径配置（主群保持原路径零迁移，副群落独立子目录）。"""
+        gid = group_id.strip()
+        if not gid or gid == self.group_id.strip():
+            return self
+        data_group_dir = self.l0_db_path.parent / "groups" / gid
+        return self.model_copy(
+            update={
+                "group_id": gid,
+                "extra_group_ids": "",
+                "workspace_dir": self.workspace_dir / "GROUPS" / gid,
+                "l0_db_path": data_group_dir / "v2_l0.db",
+                "shadow_log_path": data_group_dir / "shadow_log.jsonl",
+                "snapshots_dir": data_group_dir / "snapshots",
+                "web_console_enabled": False,
+                "breeze_checkin_enabled": False,
+            }
+        )
 
     @property
     def peer_bot_names(self) -> set[str]:

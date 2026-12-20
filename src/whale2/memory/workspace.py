@@ -78,21 +78,24 @@ class MemoryWorkspace:
     - PEOPLE/<user_id>.md：按活跃群友分人的印象卡（按需拼装）
     """
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, shared_soul_path: Path | None = None) -> None:
         self.root = root
+        self.shared_soul_path = shared_soul_path
         self.people_dir = root / "PEOPLE"
         self.root.mkdir(parents=True, exist_ok=True)
         self.people_dir.mkdir(parents=True, exist_ok=True)
 
     def ensure_initialized(self, template_dir: Path | str | None = None) -> list[str]:
-        """首次启动时从通用模板目录初始化缺失的 SOUL/GROUP/JARGON，绝不覆盖用户已有记忆。"""
+        """首次启动时从通用模板目录初始化缺失的核心卡片，绝不覆盖用户已有记忆。"""
         base = Path(sys._MEIPASS) if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[3]
         src = Path(template_dir) if template_dir is not None else base / "templates" / "workspace"
         if not src.is_dir():
             return []
         self.root.mkdir(parents=True, exist_ok=True)
         created: list[str] = []
-        for name in ("SOUL.md", "GROUP.md", "JARGON.md"):
+        # 若设置了 shared_soul_path（多群副群），默认继承主群 SOUL.md，不复制过时模板
+        names = ("GROUP.md", "JARGON.md", "STYLE_EXAMPLES.md") if self.shared_soul_path else ("SOUL.md", "GROUP.md", "JARGON.md", "STYLE_EXAMPLES.md")
+        for name in names:
             target = self.root / name
             source = src / name
             if not target.exists() and source.is_file():
@@ -107,7 +110,12 @@ class MemoryWorkspace:
 
     @property
     def soul(self) -> str:
-        return self._read_text(self.root / "SOUL.md")
+        local_soul = self._read_text(self.root / "SOUL.md")
+        if local_soul:
+            return local_soul
+        if self.shared_soul_path is not None:
+            return self._read_text(self.shared_soul_path)
+        return ""
 
     @property
     def group_vibe(self) -> str:

@@ -35,6 +35,7 @@ def build_channel(settings: Settings) -> ChannelAdapter:
         self_id=settings.self_id,
         access_token=settings.onebot_access_token,
         target_group_id=settings.group_id,
+        target_group_ids=settings.all_group_ids,
     )
 
 
@@ -178,28 +179,52 @@ def install_windows_proactor_exception_filter(loop: asyncio.AbstractEventLoop) -
     loop.set_exception_handler(_handler)
 
 
-async def run_configured(settings: Settings, on_ready: Callable[[WhaleRuntime], None] | None = None) -> None:
+async def run_configured(settings: Settings, on_ready: Callable[[object], None] | None = None) -> None:
     install_windows_proactor_exception_filter(asyncio.get_running_loop())
     lock = SingleInstanceLock(settings.pid_lock_path)
     lock.acquire()
+    if settings.extra_group_id_list:
+        from whale2.runtime.multigroup import build_multigroup_runtime
+
+        channel = build_channel(settings)
+        multi = None
+        llm = None
+        vision = None
+        try:
+            multi, llm, vision = build_multigroup_runtime(
+                settings, channel=channel, instance_lock=lock
+            )
+            if on_ready is not None:
+                on_ready(multi)
+            await multi.run_forever()
+        finally:
+            if multi is not None:
+                await multi.aclose()
+            if llm is not None:
+                await llm.aclose()
+            if vision is not None:
+                vision.close()
+            lock.release()
+        return
+
     runtime: WhaleRuntime | None = None
-    llm: OpenAICompatClient | None = None
+    llm_single: OpenAICompatClient | None = None
     l0: L0Store | None = None
-    vision: VisionCache | None = None
+    vision_single: VisionCache | None = None
     try:
-        runtime, llm, l0, vision = build_runtime(settings, instance_lock=lock)
+        runtime, llm_single, l0, vision_single = build_runtime(settings, instance_lock=lock)
         if on_ready is not None:
             on_ready(runtime)
         await runtime.run_forever()
     finally:
         if runtime is not None:
             await runtime.aclose()
-        if llm is not None:
-            await llm.aclose()
+        if llm_single is not None:
+            await llm_single.aclose()
         if runtime is not None and runtime.link_cache is not None:
             runtime.link_cache.close()
-        if vision is not None:
-            vision.close()
+        if vision_single is not None:
+            vision_single.close()
         if l0 is not None:
             l0.close()
         lock.release()

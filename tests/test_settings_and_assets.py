@@ -131,7 +131,7 @@ def test_asset_upload_converts_png_to_windows_bmp_ico_and_resets_cleanly(tmp_pat
 def test_workspace_ensure_initialized_copies_templates_without_overwriting(tmp_path: Path) -> None:
     ws = MemoryWorkspace(tmp_path / "ws")
     created = ws.ensure_initialized()
-    assert set(created) == {"SOUL.md", "GROUP.md", "JARGON.md"}
+    assert set(created) == {"SOUL.md", "GROUP.md", "JARGON.md", "STYLE_EXAMPLES.md"}
     assert "SOUL" in ws.soul
 
     # 改写 SOUL.md 后再次初始化绝不覆盖用户自定义人设

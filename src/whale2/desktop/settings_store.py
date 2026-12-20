@@ -28,6 +28,7 @@ _PUBLIC_FIELDS: tuple[tuple[str, str, str], ...] = (
     ("onebot_ws_url", "WHALE2_ONEBOT_WS_URL", "str"),
     ("shadow_mode", "WHALE2_SHADOW_MODE", "bool"),
     ("group_id", "WHALE2_GROUP_ID", "str"),
+    ("extra_group_ids", "WHALE2_EXTRA_GROUP_IDS", "str"),
     ("self_id", "WHALE2_SELF_ID", "str"),
     ("self_name", "WHALE2_SELF_NAME", "str"),
     ("owner_ids", "WHALE2_OWNER_IDS", "str"),

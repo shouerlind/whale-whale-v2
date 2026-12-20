@@ -1,0 +1,431 @@
+"""单进程多群路由器、物理隔离记忆台与管理台多群切换离线单测。"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
+from urllib.request import Request, urlopen
+
+import pytest
+import websockets
+
+from whale2.channel.onebot11 import IncomingMessage, OneBot11Client
+from whale2.config import Settings
+from whale2.llm import LLMResponse
+from whale2.memory.store import L0Store
+from whale2.memory.workspace import MemoryWorkspace
+from whale2.runtime.context import GroupContext
+from whale2.runtime.multigroup import MultiGroupRuntime, _build_single_group_runtime
+from whale2.tools.vision import VisionCache
+from whale2.web.server import LocalWebConsole
+
+
+class _FakeChannel:
+    def __init__(self, events_list: list[IncomingMessage] | None = None) -> None:
+        self._events = list(events_list or [])
+        self.sent_group: list[tuple[str, str, str | None]] = []
+        self.sent_private: list[tuple[str, str]] = []
+        self.closed = False
+
+    async def events(self) -> AsyncIterator[IncomingMessage]:
+        for ev in self._events:
+            yield ev
+
+    async def send_group_message(
+        self,
+        group_id: str,
+        text: str,
+        *,
+        reply_to: str | None = None,
+    ) -> str | None:
+        self.sent_group.append((group_id, text, reply_to))
+        return f"sent_{len(self.sent_group)}"
+
+    async def send_group_voice(self, group_id: str, audio_path: Path) -> str | None:
+        return None
+
+    async def send_group_image(self, group_id: str, image_path: Path) -> str | None:
+        return None
+
+    async def send_private_message(self, user_id: str, text: str) -> str | None:
+        self.sent_private.append((user_id, text))
+        return f"priv_{len(self.sent_private)}"
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class _FakeLLM:
+    def __init__(self) -> None:
+        self.calls: list[list[dict[str, str]]] = []
+
+    def with_timeout(self, timeout_seconds: float) -> _FakeLLM:
+        return self
+
+    async def chat(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        model: str | None = None,
+        temperature: float = 0.7,
+        max_tokens: int = 512,
+        disable_thinking: bool = False,
+        json_mode: bool = False,
+    ) -> LLMResponse:
+        self.calls.append(messages)
+        user_text = str(messages[-1].get("content", "")) if messages else ""
+        if "A群暗号" in user_text:
+            payload = {
+                "action": "reply",
+                "vibe": "casual",
+                "reason": "接A群话题",
+                "reply": "A群收到啦",
+            }
+        elif "B群暗号" in user_text:
+            payload = {
+                "action": "reply",
+                "vibe": "casual",
+                "reason": "接B群话题",
+                "reply": "B群收到啦",
+            }
+        else:
+            payload = {"action": "ignore", "reason": "略过"}
+        return LLMResponse(
+            content=json.dumps(payload, ensure_ascii=False),
+            latency_ms=5,
+            model=model or "fake",
+            usage={},
+        )
+
+
+def _http_json(url: str, *, method: str = "GET", body: dict[str, Any] | None = None) -> dict[str, Any]:
+    data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
+    headers = {"Content-Type": "application/json"} if data is not None else {}
+    req = Request(url, data=data, headers=headers, method=method)
+    with urlopen(req, timeout=5) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def test_settings_extra_groups_and_for_group(tmp_path: Path) -> None:
+    s = Settings(
+        _env_file=None,
+        group_id="100001",
+        extra_group_ids="100002, 100001，100003, 100002",
+        workspace_dir=tmp_path / "workspace",
+        l0_db_path=tmp_path / "data" / "v2_l0.db",
+        shadow_log_path=tmp_path / "data" / "shadow_log.jsonl",
+        snapshots_dir=tmp_path / "data" / "snapshots",
+        web_console_enabled=True,
+        breeze_checkin_enabled=True,
+    )
+    assert s.extra_group_id_list == ["100002", "100003"]
+    assert s.all_group_ids == ["100001", "100002", "100003"]
+    assert s.for_group("100001") is s
+
+    sub = s.for_group("100002")
+    assert sub.group_id == "100002"
+    assert sub.extra_group_ids == ""
+    assert sub.workspace_dir == tmp_path / "workspace" / "GROUPS" / "100002"
+    assert sub.l0_db_path == tmp_path / "data" / "groups" / "100002" / "v2_l0.db"
+    assert sub.shadow_log_path == tmp_path / "data" / "groups" / "100002" / "shadow_log.jsonl"
+    assert sub.snapshots_dir == tmp_path / "data" / "groups" / "100002" / "snapshots"
+    assert sub.web_console_enabled is False
+    assert sub.breeze_checkin_enabled is False
+
+
+def test_memory_workspace_shared_soul_inheritance_and_override(tmp_path: Path) -> None:
+    main_ws = MemoryWorkspace(tmp_path / "workspace")
+    main_ws.ensure_initialized()
+    (main_ws.root / "SOUL.md").write_text("# 鲸鲸主群核心人设\n轻松随和", encoding="utf-8")
+    (main_ws.root / "GROUP.md").write_text("# 主群背景\n热闹大群", encoding="utf-8")
+
+    sub_ws = MemoryWorkspace(
+        tmp_path / "workspace" / "GROUPS" / "100002",
+        shared_soul_path=main_ws.root / "SOUL.md",
+    )
+    sub_ws.ensure_initialized()
+
+    # 副群初始化不主动写本地 SOUL.md，自动继承主群
+    assert not (sub_ws.root / "SOUL.md").exists()
+    assert "鲸鲸主群核心人设" in sub_ws.soul
+    assert "热闹大群" not in sub_ws.group_vibe
+
+    # 副群显式保存本地 SOUL.md 后转为独立覆盖，不污染主群
+    (sub_ws.root / "SOUL.md").write_text("# 副群专属人设\n更熟更放松", encoding="utf-8")
+    assert "副群专属人设" in sub_ws.soul
+    assert "鲸鲸主群核心人设" in main_ws.soul
+
+
+@pytest.mark.asyncio
+async def test_onebot11_client_multi_group_filter() -> None:
+    frames = [
+        {
+            "post_type": "message",
+            "message_type": "group",
+            "group_id": 100001,
+            "user_id": 2001,
+            "message_id": 11,
+            "message": [{"type": "text", "data": {"text": "来自A群"}}],
+            "sender": {"nickname": "阿甲"},
+            "time": 1700000001,
+        },
+        {
+            "post_type": "message",
+            "message_type": "group",
+            "group_id": 999999,
+            "user_id": 2002,
+            "message_id": 12,
+            "message": [{"type": "text", "data": {"text": "来自未订阅群"}}],
+            "sender": {"nickname": "路人"},
+            "time": 1700000002,
+        },
+        {
+            "post_type": "message",
+            "message_type": "group",
+            "group_id": 100002,
+            "user_id": 2003,
+            "message_id": 13,
+            "message": [{"type": "text", "data": {"text": "来自B群"}}],
+            "sender": {"nickname": "阿乙"},
+            "time": 1700000003,
+        },
+        {
+            "post_type": "message",
+            "message_type": "private",
+            "user_id": 8888,
+            "message_id": 14,
+            "message": [{"type": "text", "data": {"text": "私聊状态"}}],
+            "sender": {"nickname": "主人"},
+            "time": 1700000004,
+        },
+    ]
+
+    async def _handler(ws: Any) -> None:
+        for frame in frames:
+            await ws.send(json.dumps(frame, ensure_ascii=False))
+        await asyncio.sleep(0.2)
+
+    async with websockets.serve(_handler, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        client = OneBot11Client(
+            f"ws://127.0.0.1:{port}",
+            self_id="10000",
+            target_group_ids=["100001", "100002"],
+        )
+        received: list[IncomingMessage] = []
+        async for ev in client.events():
+            received.append(ev)
+            if len(received) >= 3:
+                await client.close()
+                break
+
+    assert [(e.group_id, e.is_private, e.text) for e in received] == [
+        ("100001", False, "来自A群"),
+        ("100002", False, "来自B群"),
+        ("", True, "私聊状态"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_multigroup_runtime_strict_isolation_and_private_routing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("whale2.runtime.delivery.calc_typing_delay_seconds", lambda *a, **k: 0.0)
+    base_settings = Settings(
+        _env_file=None,
+        group_id="100001",
+        extra_group_ids="100002",
+        self_id="10000",
+        self_name="鲸鲸",
+        owner_ids="8888",
+        shadow_mode=False,
+        single_hop=True,
+        vision_enabled=False,
+        web_lookup_enabled=False,
+        voice_enabled=False,
+        proactive_enabled=False,
+        breeze_checkin_enabled=False,
+        web_console_enabled=False,
+        debounce_seconds=0.0,
+        mention_debounce_seconds=0.0,
+        min_gap_seconds=0.0,
+        workspace_dir=tmp_path / "workspace",
+        l0_db_path=tmp_path / "data" / "v2_l0.db",
+        shadow_log_path=tmp_path / "data" / "shadow_log.jsonl",
+        snapshots_dir=tmp_path / "data" / "snapshots",
+    )
+
+    channel = _FakeChannel()
+    llm = _FakeLLM()
+    vision = VisionCache(
+        base_settings.l0_db_path,
+        llm_base_url="http://127.0.0.1:9",
+        llm_api_key="test",
+        vision_model="fake-vision",
+        enabled=False,
+    )
+
+    rt_a, store_a = _build_single_group_runtime(
+        base_settings,
+        channel=channel,  # type: ignore[arg-type]
+        llm=llm,  # type: ignore[arg-type]
+        vision=vision,
+    )
+    sub_settings = base_settings.for_group("100002")
+    rt_b, store_b = _build_single_group_runtime(
+        sub_settings,
+        channel=channel,  # type: ignore[arg-type]
+        llm=llm,  # type: ignore[arg-type]
+        vision=vision,
+        shared_soul_path=base_settings.workspace_dir / "SOUL.md",
+    )
+    # 屏蔽真实系统时钟作息，确保单测在任意时段秒级稳定通过
+    rt_a.life = None
+    rt_b.life = None
+
+    multi = MultiGroupRuntime(
+        base_settings,
+        channel,  # type: ignore[arg-type]
+        {"100001": rt_a, "100002": rt_b},
+        [store_a, store_b],
+    )
+
+    now_ms = int(time.time() * 1000)
+    try:
+        await multi.handle_incoming(
+            IncomingMessage(
+                msg_id="m1",
+                group_id="100001",
+                user_id="2001",
+                nickname="阿甲",
+                text="鲸鲸 A群暗号",
+                ts_ms=now_ms,
+                mentions=["10000"],
+            )
+        )
+        await multi.handle_incoming(
+            IncomingMessage(
+                msg_id="m2",
+                group_id="100002",
+                user_id="2002",
+                nickname="阿乙",
+                text="鲸鲸 B群暗号",
+                ts_ms=now_ms + 100,
+                mentions=["10000"],
+            )
+        )
+        await multi.handle_incoming(
+            IncomingMessage(
+                msg_id="m3",
+                group_id="",
+                user_id="8888",
+                nickname="主人",
+                text="状态",
+                ts_ms=now_ms + 200,
+                is_private=True,
+            )
+        )
+
+        # 等待两个群的防抖触发与异步回复任务完成
+        for _ in range(40):
+            if len(channel.sent_group) >= 2:
+                break
+            await asyncio.sleep(0.02)
+
+        # 两个群的 L0 数据库严格隔离，互不串台
+        msgs_a = [m.text for m in store_a.recent_messages(limit=20)]
+        msgs_b = [m.text for m in store_b.recent_messages(limit=20)]
+        assert any("A群暗号" in t for t in msgs_a)
+        assert not any("B群暗号" in t for t in msgs_a)
+        assert any("B群暗号" in t for t in msgs_b)
+        assert not any("A群暗号" in t for t in msgs_b)
+
+        # 发送通道精准落到各自群号，私聊路由给主群并返回状态
+        assert any(gid == "100001" and "A群收到啦" in txt for gid, txt, _ in channel.sent_group)
+        assert any(gid == "100002" and "B群收到啦" in txt for gid, txt, _ in channel.sent_group)
+        assert any(uid == "8888" and "模式：" in txt for uid, txt in channel.sent_private)
+    finally:
+        await multi.aclose()
+        await multi.aclose()  # 幂等关闭校验
+        vision.close()
+
+
+def test_web_console_multigroup_switching(tmp_path: Path) -> None:
+    s_main = Settings(
+        _env_file=None,
+        group_id="100001",
+        extra_group_ids="100002",
+        workspace_dir=tmp_path / "workspace",
+        l0_db_path=tmp_path / "data" / "v2_l0.db",
+        shadow_log_path=tmp_path / "data" / "shadow_log.jsonl",
+        snapshots_dir=tmp_path / "data" / "snapshots",
+        web_console_enabled=True,
+        web_console_host="127.0.0.1",
+        web_console_port=0,
+    )
+    ws_main = MemoryWorkspace(s_main.workspace_dir)
+    ws_main.ensure_initialized()
+    (ws_main.root / "SOUL.md").write_text("# 主群灵魂内容", encoding="utf-8")
+    (ws_main.root / "GROUP.md").write_text("# 主群原背景", encoding="utf-8")
+    l0_main = L0Store(s_main.l0_db_path)
+    ctx_main = GroupContext(s_main, l0_main, workspace=ws_main)
+
+    s_sub = s_main.for_group("100002")
+    ws_sub = MemoryWorkspace(s_sub.workspace_dir, shared_soul_path=ws_main.root / "SOUL.md")
+    ws_sub.ensure_initialized()
+    l0_sub = L0Store(s_sub.l0_db_path)
+    ctx_sub = GroupContext(s_sub, l0_sub, workspace=ws_sub)
+
+    console = LocalWebConsole(ctx_main, extra_contexts={"100002": ctx_sub}, port=0)
+    assert console.start()
+    base = console.url
+    try:
+        st_main = _http_json(f"{base}/api/status")
+        assert st_main["group_id"] == "100001"
+        assert st_main["groups"] == ["100001", "100002"]
+        assert st_main["active_group"] == "100001"
+
+        st_sub = _http_json(f"{base}/api/status?group=100002")
+        assert st_sub["group_id"] == "100002"
+        assert st_sub["active_group"] == "100002"
+
+        files_sub = _http_json(f"{base}/api/memory/files?group=100002")["items"]
+        soul_entry = next(it for it in files_sub if it["path"] == "SOUL.md")
+        assert soul_entry["inherited"] is True
+        assert "继承主群" in soul_entry["subtitle"]
+
+        soul_read = _http_json(f"{base}/api/memory/file?path=SOUL.md&group=100002")
+        assert soul_read["inherited"] is True
+        assert "主群灵魂内容" in soul_read["content"]
+
+        # 修改副群 GROUP.md 不影响主群 GROUP.md，且快照归属副群
+        save_res = _http_json(
+            f"{base}/api/memory/file",
+            method="PUT",
+            body={"path": "GROUP.md", "content": "# 副群安静熟人小群", "group": "100002"},
+        )
+        assert save_res["ok"] is True
+        assert "副群安静熟人小群" in (ws_sub.root / "GROUP.md").read_text(encoding="utf-8")
+        assert "主群原背景" in (ws_main.root / "GROUP.md").read_text(encoding="utf-8")
+
+        snaps_sub = _http_json(f"{base}/api/snapshots?group=100002")["items"]
+        snaps_main = _http_json(f"{base}/api/snapshots?group=100001")["items"]
+        assert len(snaps_sub) >= 1
+        assert len(snaps_main) == 0
+
+        # 副群手动新增习惯仅写入副群 HABITS.md
+        _http_json(
+            f"{base}/api/habits/manual",
+            method="POST",
+            body={"rule": "副群说话更温柔一点", "group": "100002"},
+        )
+        assert "副群说话更温柔一点" in ws_sub.load_habits()
+        assert "副群说话更温柔一点" not in ws_main.load_habits()
+    finally:
+        console.stop()
+        l0_main.close()
+        l0_sub.close()

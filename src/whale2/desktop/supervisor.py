@@ -228,6 +228,11 @@ class DesktopSupervisor:
         worker = self._embedded
         return worker.context if worker else None
 
+    @property
+    def embedded_contexts(self) -> dict[str, Any]:
+        worker = self._embedded
+        return dict(worker.contexts) if worker and worker.contexts else {}
+
     def is_managed_llbot_running(self) -> bool:
         with self._lock:
             return self._managed_llbot_proc is not None and self._managed_llbot_proc.poll() is None
@@ -261,6 +266,8 @@ class DesktopSupervisor:
         self.settings.shadow_mode = bool(enabled)
         if ctx := self.embedded_context:
             ctx.settings.shadow_mode = bool(enabled)
+        for gctx in self.embedded_contexts.values():
+            gctx.settings.shadow_mode = bool(enabled)
         label = "影子旁听（只看不发）" if enabled else "正式发言（会往群里发消息）"
         self._record_log(f"[launcher] 已切换运行模式：{label}")
         restarted = False
@@ -379,6 +386,7 @@ class DesktopSupervisor:
         return {
             "desktop_mode": True,
             "standalone": bool(getattr(sys, "frozen", False)),
+            "groups": self.settings.all_group_ids,
             "phase": phase,
             "message": message,
             "shadow_mode": shadow_mode,

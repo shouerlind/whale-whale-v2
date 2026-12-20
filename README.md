@@ -219,7 +219,8 @@ cd whale-whale-v2
 | `WHALE2_LLBOT_EXE_PATH` | 空 | 无头 QQ 内核路径（`LuckyLillia.exe` 或 `llbot.js`，配置后自动静默后台拉起） |
 | `WHALE2_LLBOT_WEBUI_URL` | `http://127.0.0.1:3081` | 本机回环登录桥接地址（用于鲸鲸内直接扫码/快捷登录） |
 | `WHALE2_SHADOW_MODE` | `true` | `true` 仅旁听落日志，`false` 正式群发 |
-| `WHALE2_GROUP_ID` / `WHALE2_SELF_ID` | — | 目标 QQ 群号 / 机器人自身 QQ 号 |
+| `WHALE2_GROUP_ID` / `WHALE2_SELF_ID` | — | 主目标 QQ 群号 / 机器人自身 QQ 号 |
+| `WHALE2_EXTRA_GROUP_IDS` | 空 | 可选副群 QQ 群号（逗号分隔），单进程多群托管，每群记忆与 L0 数据库完全物理隔离 |
 | `WHALE2_OWNER_IDS` | — | 主人 QQ 白名单（逗号分隔，启用私聊遥控与故障告警） |
 | `WHALE2_BOT_NICKNAMES` / `WHALE2_BOT_USER_IDS` | — | 同群其他聊天机器人（避让防互刷） |
 | `WHALE2_SILENT_BOT_NICKNAMES` / `WHALE2_SILENT_BOT_USER_IDS` | — | 同群工具/播报类机器人（完全忽略不入上下文） |

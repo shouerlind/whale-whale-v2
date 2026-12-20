@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from whale2.desktop.settings_store import get_assets_status, resolve_asset_path
 from whale2.eval.stats import compute_stats
+from whale2.memory.store import L0Store
 from whale2.memory.workspace import MemoryWorkspace
 from whale2.runtime.context import GroupContext
 from whale2.runtime.storage import WorkspaceSnapshotManager, iter_shadow_log_files
@@ -357,6 +358,7 @@ class LocalWebConsole:
         self,
         ctx: GroupContext,
         *,
+        extra_contexts: dict[str, GroupContext] | None = None,
         host: str | None = None,
         port: int | None = None,
         enabled: bool | None = None,
@@ -365,6 +367,8 @@ class LocalWebConsole:
         app_controller: Any | None = None,
     ) -> None:
         self._ctx = ctx
+        self._extra_contexts: dict[str, GroupContext] = dict(extra_contexts or {})
+        self._lazy_contexts: dict[str, tuple[GroupContext, L0Store]] = {}
         self.enabled = ctx.settings.web_console_enabled if enabled is None else bool(enabled)
         raw_host = ctx.settings.web_console_host if host is None else host
         self.host = validate_loopback_host(raw_host)
@@ -382,35 +386,84 @@ class LocalWebConsole:
     def ctx(self) -> GroupContext:
         return getattr(self._app_controller, "embedded_context", None) or self._ctx
 
-    def _workspace(self) -> MemoryWorkspace:
-        if self.ctx.workspace is not None:
-            return self.ctx.workspace
-        return MemoryWorkspace(self.ctx.settings.workspace_dir)
+    def _all_contexts(self) -> dict[str, GroupContext]:
+        primary = self.ctx
+        result: dict[str, GroupContext] = {}
+        if primary.group_id:
+            result[primary.group_id] = primary
+        for gid, gctx in self._extra_contexts.items():
+            if gid and gid not in result:
+                result[gid] = gctx
+        live = getattr(self._app_controller, "embedded_contexts", None)
+        if isinstance(live, dict):
+            for gid, gctx in live.items():
+                if gid:
+                    result[gid] = gctx
+        # 停机或刚在设置页新增副群时，按需懒建只读上下文以便直接编辑副群记忆
+        primary_soul = self._ctx.settings.workspace_dir / "SOUL.md"
+        for gid in self._ctx.settings.extra_group_id_list:
+            if gid in result:
+                continue
+            cached = self._lazy_contexts.get(gid)
+            if cached is None:
+                gs = self._ctx.settings.for_group(gid)
+                ws = MemoryWorkspace(gs.workspace_dir, shared_soul_path=primary_soul)
+                ws.ensure_initialized()
+                l0 = L0Store(gs.l0_db_path)
+                gctx = GroupContext(gs, l0, workspace=ws)
+                self._lazy_contexts[gid] = (gctx, l0)
+                cached = (gctx, l0)
+            result[gid] = cached[0]
+        return result
 
-    def _snapshot_manager(self) -> WorkspaceSnapshotManager:
-        if self.ctx.snapshots is not None:
-            return self.ctx.snapshots
-        ws = self._workspace()
+    def _ctx_for(self, group_id: str | None = None) -> GroupContext:
+        gid = (group_id or "").strip()
+        if not gid:
+            return self.ctx
+        return self._all_contexts().get(gid, self.ctx)
+
+    def _workspace(self, group_id: str | None = None) -> MemoryWorkspace:
+        target_ctx = self._ctx_for(group_id)
+        if target_ctx.workspace is not None:
+            return target_ctx.workspace
+        return MemoryWorkspace(target_ctx.settings.workspace_dir)
+
+    def _snapshot_manager(self, group_id: str | None = None) -> WorkspaceSnapshotManager:
+        target_ctx = self._ctx_for(group_id)
+        if target_ctx.snapshots is not None:
+            return target_ctx.snapshots
+        ws = self._workspace(group_id)
         return WorkspaceSnapshotManager(
             ws.root,
-            self.ctx.settings.snapshots_dir,
-            max_snapshots=self.ctx.settings.max_snapshots,
+            target_ctx.settings.snapshots_dir,
+            max_snapshots=target_ctx.settings.max_snapshots,
         )
 
-    def _list_memory_files(self) -> list[dict[str, Any]]:
-        ws = self._workspace()
+    def _list_memory_files(self, group_id: str | None = None) -> list[dict[str, Any]]:
+        ws = self._workspace(group_id)
         items: list[dict[str, Any]] = []
         for name in _CORE_MEMORY_FILES:
             p = ws.root / name
             exists = p.is_file()
-            stat = p.stat() if exists else None
+            inherited = (
+                not exists
+                and name == "SOUL.md"
+                and ws.shared_soul_path is not None
+                and ws.shared_soul_path.is_file()
+            )
+            stat = (
+                p.stat()
+                if exists
+                else (ws.shared_soul_path.stat() if inherited and ws.shared_soul_path else None)
+            )
             items.append(
                 {
                     "path": name,
                     "display_name": _CORE_MEMORY_LABELS.get(name, name),
-                    "subtitle": name,
+                    "subtitle": "SOUL.md（继承主群）" if inherited else name,
                     "group": "core",
-                    "exists": exists,
+                    "exists": exists or inherited,
+                    "inherited": inherited,
                     "size": stat.st_size if stat else 0,
                     "updated_at": (
                         datetime.fromtimestamp(stat.st_mtime, tz=CST).isoformat() if stat else ""
@@ -450,10 +503,17 @@ class LocalWebConsole:
                     )
         return items
 
-    def _read_memory_file(self, rel_path: str) -> dict[str, Any]:
-        ws = self._workspace()
+    def _read_memory_file(self, rel_path: str, group_id: str | None = None) -> dict[str, Any]:
+        ws = self._workspace(group_id)
         norm, target = _resolve_memory_path(ws.root, rel_path)
         if not target.is_file():
+            if norm == "SOUL.md" and ws.shared_soul_path is not None and ws.shared_soul_path.is_file():
+                return {
+                    "path": norm,
+                    "exists": False,
+                    "inherited": True,
+                    "content": ws.soul,
+                }
             if norm in _CORE_MEMORY_FILES:
                 return {"path": norm, "exists": False, "content": ""}
             raise FileNotFoundError(f"记忆文件不存在：{norm}")
@@ -463,12 +523,14 @@ class LocalWebConsole:
             "content": target.read_text(encoding="utf-8", errors="replace"),
         }
 
-    def _save_memory_file(self, rel_path: str, content: object) -> dict[str, Any]:
-        ws = self._workspace()
+    def _save_memory_file(
+        self, rel_path: str, content: object, group_id: str | None = None
+    ) -> dict[str, Any]:
+        ws = self._workspace(group_id)
         norm, target = _resolve_memory_path(ws.root, rel_path)
         if not isinstance(content, str) or not content.strip():
             raise ValueError("保存内容必须为非空文本")
-        snap = self._snapshot_manager().create_snapshot(reason=f"web-edit:{norm}")
+        snap = self._snapshot_manager(group_id).create_snapshot(reason=f"web-edit:{norm}")
         target.parent.mkdir(parents=True, exist_ok=True)
         normalized_text = content.rstrip() + "\n"
         target.write_text(normalized_text, encoding="utf-8")
@@ -479,8 +541,8 @@ class LocalWebConsole:
             "bytes": len(normalized_text.encode("utf-8")),
         }
 
-    def _list_snapshots_payload(self) -> dict[str, Any]:
-        snaps = self._snapshot_manager().list_snapshots()
+    def _list_snapshots_payload(self, group_id: str | None = None) -> dict[str, Any]:
+        snaps = self._snapshot_manager(group_id).list_snapshots()
         return {
             "count": len(snaps),
             "items": [
@@ -495,21 +557,23 @@ class LocalWebConsole:
             ],
         }
 
-    def _diff_snapshot_payload(self, snapshot_id: str) -> dict[str, Any]:
+    def _diff_snapshot_payload(self, snapshot_id: str, group_id: str | None = None) -> dict[str, Any]:
         clean_id = _validate_snapshot_id(snapshot_id)
-        diffs = self._snapshot_manager().diff_snapshot(clean_id)
+        diffs = self._snapshot_manager(group_id).diff_snapshot(clean_id)
         return {
             "snapshot_id": clean_id,
             "count": len(diffs),
             "diffs": [asdict(d) for d in diffs],
         }
 
-    def _restore_snapshot_payload(self, snapshot_id: str, rel_path: str | None) -> dict[str, Any]:
+    def _restore_snapshot_payload(
+        self, snapshot_id: str, rel_path: str | None, group_id: str | None = None
+    ) -> dict[str, Any]:
         clean_id = _validate_snapshot_id(snapshot_id)
         norm_rel: str | None = None
         if rel_path is not None and str(rel_path).strip():
             norm_rel = validate_memory_rel_path(str(rel_path))
-        changed = self._snapshot_manager().restore_snapshot(
+        changed = self._snapshot_manager(group_id).restore_snapshot(
             clean_id,
             rel_path=norm_rel,
             backup_before_restore=True,
@@ -521,8 +585,8 @@ class LocalWebConsole:
             "changed": changed,
         }
 
-    def _habits_payload(self) -> dict[str, Any]:
-        ws = self._workspace()
+    def _habits_payload(self, group_id: str | None = None) -> dict[str, Any]:
+        ws = self._workspace(group_id)
         return {
             "pending": [asdict(item) for item in ws.load_pending_habits()],
             "active": ws.load_habits(),
@@ -549,9 +613,11 @@ class LocalWebConsole:
         must_not = _parse_keyword_list(payload.get("must_not_contain"))
         must_contain = _parse_keyword_list(payload.get("must_contain"))
         record_feedback = bool(payload.get("record_feedback", False))
+        group_id = str(payload.get("group") or "").strip() or None
+        target_ctx = self._ctx_for(group_id)
 
         context_msgs = None
-        l0_path = self.ctx.settings.l0_db_path
+        l0_path = target_ctx.settings.l0_db_path
         if l0_path.is_file() and entry.get("ts"):
             try:
                 ts_ms = int(datetime.fromisoformat(str(entry["ts"])).timestamp() * 1000)
@@ -569,14 +635,14 @@ class LocalWebConsole:
             expected_action=expected_action,
             must_not_contain=must_not,
             must_contain=must_contain,
-            self_id=self.ctx.self_id,
-            self_name=self.ctx.self_name,
+            self_id=target_ctx.self_id,
+            self_name=target_ctx.self_name,
         )
         saved_path = append_regression_case(case, cases_path=self._regression_cases_path)
 
         feedback_recorded = False
         if record_feedback:
-            ws = self._workspace()
+            ws = self._workspace(group_id)
             fb_text = description or f"线上反例复盘（期望动作：{expected_action or '更自然克制'}）"
             ts_label = datetime.now(tz=CST).strftime("%Y-%m-%d %H:%M")
             ws.append_feedback(
@@ -608,15 +674,17 @@ class LocalWebConsole:
         port = self._bound_port if self._bound_port is not None else self.port
         return f"http://{self.host}:{port}"
 
-    def _build_status_payload(self) -> dict[str, Any]:
+    def _build_status_payload(self, group_id: str | None = None) -> dict[str, Any]:
         ctrl = self._app_controller
         if ctrl is not None:
-            proxied = ctrl.proxy_runtime_json("/api/status")
+            q_suffix = f"?group={group_id}" if group_id else ""
+            proxied = ctrl.proxy_runtime_json(f"/api/status{q_suffix}")
             if isinstance(proxied, dict):
                 proxied["console_url"] = self.url
                 return proxied
             self._ctx.settings.shadow_mode = bool(ctrl.get_shadow_mode())
-        ctx = self.ctx
+        all_ctxs = self._all_contexts()
+        ctx = all_ctxs.get((group_id or "").strip(), self.ctx)
         snap = build_status_snapshot(ctx).to_dict()
         llbot_host, llbot_port = _parse_host_port(ctx.settings.onebot_ws_url, "127.0.0.1", 3001)
         magpie_host, magpie_port = _parse_host_port(ctx.settings.llm_base_url, "127.0.0.1", 3425)
@@ -637,19 +705,22 @@ class LocalWebConsole:
             },
         }
         snap["console_url"] = self.url
+        snap["groups"] = list(all_ctxs.keys())
+        snap["active_group"] = ctx.group_id
         snap["assets"] = get_assets_status(self._workspace().root)
         return snap
 
-    def _build_stats_payload(self, days: int) -> dict[str, Any]:
+    def _build_stats_payload(self, days: int, group_id: str | None = None) -> dict[str, Any]:
         window_days = max(1, min(30, int(days)))
+        target_ctx = self._ctx_for(group_id)
         ws_dir = (
-            self.ctx.workspace.root
-            if self.ctx.workspace is not None
-            else self.ctx.settings.workspace_dir
+            target_ctx.workspace.root
+            if target_ctx.workspace is not None
+            else target_ctx.settings.workspace_dir
         )
         summary = compute_stats(
-            self.ctx.settings.shadow_log_path,
-            self.ctx.settings.l0_db_path,
+            target_ctx.settings.shadow_log_path,
+            target_ctx.settings.l0_db_path,
             ws_dir,
             days=window_days,
         )
@@ -788,8 +859,10 @@ class LocalWebConsole:
                         self._send_json(HTTPStatus.OK, ctrl.get_logs(since=since, limit=limit))
                         return
 
+                    group_q = (qs.get("group") or [""])[0].strip() or None
+
                     if path == "/api/status":
-                        self._send_json(HTTPStatus.OK, console._build_status_payload())
+                        self._send_json(HTTPStatus.OK, console._build_status_payload(group_q))
                         return
 
                     if path == "/api/stats":
@@ -798,7 +871,7 @@ class LocalWebConsole:
                             days = int(raw_days)
                         except ValueError:
                             days = 7
-                        self._send_json(HTTPStatus.OK, console._build_stats_payload(days))
+                        self._send_json(HTTPStatus.OK, console._build_stats_payload(days, group_q))
                         return
 
                     if path == "/api/decisions":
@@ -818,7 +891,7 @@ class LocalWebConsole:
                         except ValueError:
                             limit = 100
                         items = query_merged_decisions(
-                            console.ctx,
+                            console._ctx_for(group_q),
                             action=action,
                             only_errors=only_errors,
                             query=query,
@@ -831,26 +904,26 @@ class LocalWebConsole:
                         return
 
                     if path == "/api/memory/files":
-                        files = console._list_memory_files()
+                        files = console._list_memory_files(group_q)
                         self._send_json(HTTPStatus.OK, {"count": len(files), "items": files})
                         return
 
                     if path == "/api/memory/file":
                         rel = (qs.get("path") or [""])[0]
-                        self._send_json(HTTPStatus.OK, console._read_memory_file(rel))
+                        self._send_json(HTTPStatus.OK, console._read_memory_file(rel, group_q))
                         return
 
                     if path == "/api/snapshots":
-                        self._send_json(HTTPStatus.OK, console._list_snapshots_payload())
+                        self._send_json(HTTPStatus.OK, console._list_snapshots_payload(group_q))
                         return
 
                     if path.startswith("/api/snapshots/") and path.endswith("/diff"):
                         snap_id = path[len("/api/snapshots/") : -len("/diff")]
-                        self._send_json(HTTPStatus.OK, console._diff_snapshot_payload(snap_id))
+                        self._send_json(HTTPStatus.OK, console._diff_snapshot_payload(snap_id, group_q))
                         return
 
                     if path == "/api/habits/pending":
-                        self._send_json(HTTPStatus.OK, console._habits_payload())
+                        self._send_json(HTTPStatus.OK, console._habits_payload(group_q))
                         return
 
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found", "path": path})
@@ -867,11 +940,14 @@ class LocalWebConsole:
             def do_PUT(self) -> None:  # noqa: N802
                 parsed = urlparse(self.path)
                 path = parsed.path or "/"
+                qs = parse_qs(parsed.query)
+                group_q = (qs.get("group") or [""])[0].strip() or None
                 try:
                     if path == "/api/memory/file":
                         body = self._read_json_body()
                         rel = str(body.get("path") or "")
-                        result = console._save_memory_file(rel, body.get("content"))
+                        gid = str(body.get("group") or "").strip() or group_q
+                        result = console._save_memory_file(rel, body.get("content"), gid)
                         self._send_json(HTTPStatus.OK, result)
                         return
                     if path == "/api/app/settings":
@@ -897,22 +973,25 @@ class LocalWebConsole:
             def do_POST(self) -> None:  # noqa: N802
                 parsed = urlparse(self.path)
                 path = parsed.path or "/"
+                qs = parse_qs(parsed.query)
+                group_q = (qs.get("group") or [""])[0].strip() or None
                 try:
                     if path.startswith("/api/snapshots/") and path.endswith("/restore"):
                         snap_id = path[len("/api/snapshots/") : -len("/restore")]
                         body = self._read_json_body()
                         rel = body.get("rel_path")
+                        gid = str(body.get("group") or "").strip() or group_q
                         self._send_json(
                             HTTPStatus.OK,
                             console._restore_snapshot_payload(
-                                snap_id, str(rel) if rel is not None else None
+                                snap_id, str(rel) if rel is not None else None, gid
                             ),
                         )
                         return
 
                     if path.startswith("/api/habits/pending/") and path.endswith("/approve"):
                         habit_id = unquote(path[len("/api/habits/pending/") : -len("/approve")]).strip()
-                        ws = console._workspace()
+                        ws = console._workspace(group_q)
                         approved = ws.approve_pending_habit(habit_id)
                         if approved is None:
                             self._send_json(
@@ -932,7 +1011,7 @@ class LocalWebConsole:
 
                     if path.startswith("/api/habits/pending/") and path.endswith("/reject"):
                         habit_id = unquote(path[len("/api/habits/pending/") : -len("/reject")]).strip()
-                        ws = console._workspace()
+                        ws = console._workspace(group_q)
                         rejected = ws.reject_pending_habit(habit_id)
                         if rejected is None:
                             self._send_json(
@@ -949,9 +1028,10 @@ class LocalWebConsole:
                     if path == "/api/habits/manual":
                         body = self._read_json_body()
                         rule = str(body.get("rule") or "").strip()
+                        gid = str(body.get("group") or "").strip() or group_q
                         if not rule:
                             raise ValueError("习惯内容不能为空")
-                        ws = console._workspace()
+                        ws = console._workspace(gid)
                         added = ws.add_manual_habit(rule)
                         self._send_json(
                             HTTPStatus.OK,
@@ -961,6 +1041,8 @@ class LocalWebConsole:
 
                     if path == "/api/decisions/mark-bad":
                         body = self._read_json_body()
+                        if group_q and "group" not in body:
+                            body["group"] = group_q
                         self._send_json(HTTPStatus.OK, console._mark_bad_decision(body))
                         return
 
@@ -1097,6 +1179,12 @@ class LocalWebConsole:
                 pass
         if thread is not None and thread.is_alive():
             thread.join(timeout=2.0)
+        for _gctx, l0 in list(self._lazy_contexts.values()):
+            try:
+                l0.close()
+            except Exception:
+                pass
+        self._lazy_contexts.clear()
 
     async def aclose(self) -> None:
         self.stop()

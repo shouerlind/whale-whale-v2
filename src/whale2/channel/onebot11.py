@@ -8,7 +8,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, AsyncIterator, Protocol
+from typing import Any, AsyncIterator, Iterable, Protocol
 
 import websockets
 
@@ -254,11 +254,21 @@ class OneBot11Client:
         self_id: str,
         access_token: str = "",
         target_group_id: str | None = None,
+        target_group_ids: Iterable[str] | None = None,
     ) -> None:
         self.ws_url = ws_url
         self.self_id = self_id
         self.access_token = access_token
         self.target_group_id = target_group_id
+        allowed: set[str] = set()
+        if target_group_id and str(target_group_id).strip():
+            allowed.add(str(target_group_id).strip())
+        if target_group_ids is not None:
+            for gid in target_group_ids:
+                cleaned = str(gid or "").strip()
+                if cleaned:
+                    allowed.add(cleaned)
+        self.target_group_ids = allowed
         self._deduper = _MessageDeduper()
         self._ws: Any = None
         self._closed = False
@@ -327,11 +337,11 @@ class OneBot11Client:
                         msg = parse_onebot_event(payload, self_id=self.self_id)
                         if msg is None:
                             continue
-                        # 私聊一律放行（由运行时做主人白名单校验）；群聊仍按目标群过滤
+                        # 私聊一律放行（由运行时做主人白名单校验）；群聊按目标群白名单过滤
                         if (
-                            self.target_group_id
+                            self.target_group_ids
                             and not msg.is_private
-                            and msg.group_id != self.target_group_id
+                            and msg.group_id not in self.target_group_ids
                         ):
                             continue
                         dedup_key = (

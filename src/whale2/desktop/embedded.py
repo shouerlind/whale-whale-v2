@@ -21,6 +21,7 @@ class EmbeddedRuntime(threading.Thread):
         super().__init__(name="whale2-runtime", daemon=True)
         self.settings = settings.model_copy(update={"web_console_enabled": False})
         self.context: GroupContext | None = None
+        self.contexts: dict[str, GroupContext] = {}
         self.error = ""
         self._task: asyncio.Task | None = None
         self._stopping = threading.Event()
@@ -39,14 +40,21 @@ class EmbeddedRuntime(threading.Thread):
         finally:
             self._task = None
             self.context = None
+            self.contexts = {}
 
     async def _run(self) -> None:
         self._task = asyncio.current_task()
         if not self._stopping.is_set():
             await run_configured(self.settings, self._ready)
 
-    def _ready(self, runtime: WhaleRuntime) -> None:
-        self.context = runtime.ctx
+    def _ready(self, runtime: object) -> None:
+        ctx = getattr(runtime, "ctx", None)
+        self.context = ctx
+        ctxs = getattr(runtime, "contexts", None)
+        if isinstance(ctxs, dict) and ctxs:
+            self.contexts = dict(ctxs)
+        elif ctx is not None:
+            self.contexts = {ctx.group_id: ctx}
 
     def stop(self) -> None:
         self._stopping.set()
