@@ -57,10 +57,10 @@ GROUP_REFRESH_SYSTEM_PROMPT = """你是鲸鲸的周期性群像整理代理。�
 2. **温和增量，保留核心定位**：保留旧版里仍然成立的群定位与相处底线；把明显过时的旧工具名、旧阶段描述（如「刚进群」）或不再聊的话题替换成近期高频话题与真实氛围。
 3. **只写群像，不重复代码已兜底的项**：
    - 不要写静态的「句长中位 X 字 / 标点占比 X%」（系统会实时统计当场聊天节奏）；
+   - 不要列举群内其他机器人名单或「不要当真人搭话」（系统已在独立机器人配置里自动过滤和避让）；
    - 不要重复写 SOUL.md 的人设细则或说话禁令；
    - 不要把具体某一天的偶发琐事、机器人自己的生活事件写进长期群背景。
-4. **群内其他机器人对齐现实**：严格以[当前本群已配置机器人]为准简要注明（避免当成真人搭话）；若列表为空，则不要臆造机器人名字。
-5. **尊重原汁原味氛围**：客观概括群里真实的玩梗风格、笑声习惯和互动热度，不要强行净化或端着说教。"""
+4. **尊重原汁原味氛围**：客观概括群里真实的玩梗风格、笑声习惯和互动热度，不要强行净化或端着说教。"""
 
 
 def _strip_rapport_prefix(text: str) -> tuple[bool, str]:
@@ -503,10 +503,9 @@ class SleepConsolidator:
         recent_daily: str = "",
         activity_summary: str = "",
         group_label: str = "",
-        bot_descriptions: list[str] | None = None,
     ) -> str | None:
         """
-        低频周期刷新 GROUP.md：结合旧版群背景、近两周大事记、已确认黑话与本群机器人名单，
+        低频周期刷新 GROUP.md：结合旧版群背景、近两周大事记、已确认黑话与活跃统计，
         温和淘汰过时话题并保持核心定位；任何异常或畸形输出都绝不覆盖原 GROUP.md。
         """
         current_group = self.workspace.group_vibe
@@ -518,9 +517,6 @@ class SleepConsolidator:
             parts.append(f"[当前旧版 GROUP.md]\n{current_group}")
         if activity_summary:
             parts.append(f"[近期群活跃统计（仅作参考，不要生硬抄数字）]\n{activity_summary}")
-        if bot_descriptions is not None:
-            bot_text = "\n".join(f"- {b}" for b in bot_descriptions) if bot_descriptions else "（无其他机器人）"
-            parts.append(f"[当前本群已配置机器人（以此为准）]\n{bot_text}")
         if recent_daily:
             parts.append(f"[近期群聊大事记]\n{recent_daily}")
         if jargon_terms:

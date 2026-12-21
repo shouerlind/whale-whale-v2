@@ -242,25 +242,9 @@ class BackgroundScheduler:
             f"最活跃时段集中在 {top_hours_text}。"
         )
 
-        from whale2.runtime.group_profile import load_group_profile, normalize_bots_list
+        from whale2.runtime.group_profile import load_group_profile
 
         profile = load_group_profile(self.ctx.workspace.root)
-        bot_descriptions: list[str] = []
-        raw_bots = profile.get("bots")
-        structured_bots = normalize_bots_list(raw_bots) if isinstance(raw_bots, list) else []
-        if structured_bots:
-            for bot in structured_bots:
-                label = bot.get("name") or f"QQ {bot.get('user_id', '')}"
-                if bot.get("kind") == "chat":
-                    bot_descriptions.append(f"{label}（聊天类机器人，注意避让、勿当真人搭话）")
-                else:
-                    bot_descriptions.append(f"{label}（播报/工具类机器人，忽略即可）")
-        else:
-            for name in sorted(self.ctx.settings.peer_bot_names):
-                bot_descriptions.append(f"{name}（聊天类机器人，注意避让、勿当真人搭话）")
-            for name in sorted(self.ctx.settings.silent_peer_bot_names):
-                bot_descriptions.append(f"{name}（播报/工具类机器人，忽略即可）")
-
         alias = str(profile.get("alias") or "").strip()
         gid = self.ctx.settings.group_id.strip()
         group_label = f"{alias}（{gid}）" if (alias and gid) else (alias or gid)
@@ -275,7 +259,6 @@ class BackgroundScheduler:
             recent_daily=recent_daily,
             activity_summary=activity_summary,
             group_label=group_label,
-            bot_descriptions=bot_descriptions,
         )
         if not updated:
             return False

@@ -381,16 +381,16 @@ async def test_periodic_group_vibe_refresh_gates_snapshot_and_fallback(tmp_path:
         assert ws.group_vibe == original_group
         assert l0.get_kv(GROUP_REFRESH_CURSOR_KEY) is None
 
-        # 4. 正常输出：更新 GROUP.md、带上结构化 Bot 提示、留快照并推进游标
+        # 4. 正常输出：更新 GROUP.md、留快照并推进游标（不向 GROUP.md 重复注入机器人清单）
         llm.reply_text = (
             "# GROUP · 测试小群（123456）\n\n"
             "- **定位**：熟人高活跃测试小群。\n"
             "- **近期高频话题**：输入法折腾、AI 工具与表情包斗图。\n"
-            "- **群内其他机器人**：`播报酱` 为播报工具机器人，忽略即可。"
+            "- **群聊氛围**：熟人起哄玩梗轻松自然。"
         )
         assert await scheduler.maybe_refresh_group_vibe(now=now) is True
         assert llm.calls == 2
-        assert "播报酱" in llm.prompts[-1]
+        assert "播报酱" not in llm.prompts[-1]
         assert "输入法折腾" in ws.group_vibe
         assert l0.get_kv(GROUP_REFRESH_CURSOR_KEY) == str(int(now.timestamp() * 1000))
         assert len(snaps.list_snapshots()) >= 1
