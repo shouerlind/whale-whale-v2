@@ -18,6 +18,12 @@ from whale2.eval.stats import compute_stats
 from whale2.memory.store import L0Store
 from whale2.memory.workspace import MemoryWorkspace
 from whale2.runtime.context import GroupContext
+from whale2.runtime.group_profile import (
+    apply_group_profile_live,
+    load_group_profile,
+    read_group_profile_payload,
+    save_group_profile,
+)
 from whale2.runtime.storage import WorkspaceSnapshotManager, iter_shadow_log_files
 from whale2.runtime.telemetry import build_status_snapshot
 
@@ -674,6 +680,105 @@ class LocalWebConsole:
         port = self._bound_port if self._bound_port is not None else self.port
         return f"http://{self.host}:{port}"
 
+    def _groups_meta_list(self, all_ctxs: dict[str, GroupContext]) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        for gid, gctx in all_ctxs.items():
+            snap = build_status_snapshot(gctx)
+            ws_dir = gctx.workspace.root if gctx.workspace is not None else gctx.settings.workspace_dir
+            overrides = load_group_profile(ws_dir)
+            alias = str(overrides.get("alias") or gctx.group_alias or "").strip()
+            gctx.group_alias = alias
+            items.append(
+                {
+                    "group_id": gid,
+                    "alias": alias,
+                    "display_name": f"{alias} ({gid})" if alias else f"群 {gid}",
+                    "shadow_mode": bool(snap.shadow_mode),
+                    "muted": bool(snap.muted),
+                    "sent_today": int(snap.quotas.get("sent_today", 0)),
+                    "proactive_hour_used": int(snap.quotas.get("proactive_hour_used", 0)),
+                    "proactive_hour_limit": int(snap.quotas.get("proactive_hour_limit", 0)),
+                    "pending_habits_count": int(snap.memory.get("pending_habits_count", 0)),
+                    "people_count": int(snap.memory.get("people_count", 0)),
+                    "has_overrides": bool({k: v for k, v in overrides.items() if k != "alias"}),
+                }
+            )
+        return items
+
+    def _get_group_profile_payload(self, group_id: str | None = None) -> dict[str, Any]:
+        target_ctx = self._ctx_for(group_id)
+        ws_dir = (
+            target_ctx.workspace.root
+            if target_ctx.workspace is not None
+            else target_ctx.settings.workspace_dir
+        )
+        global_settings = (
+            self._app_controller.settings
+            if self._app_controller is not None and hasattr(self._app_controller, "settings")
+            else self._ctx.settings
+        )
+        data = read_group_profile_payload(global_settings, ws_dir)
+        data["group_id"] = target_ctx.group_id
+        data["muted"] = bool(target_ctx.muted)
+        return data
+
+    def _save_group_profile_payload(self, body: dict[str, Any], group_id: str | None = None) -> dict[str, Any]:
+        gid = str(body.get("group") or "").strip() or group_id
+        target_ctx = self._ctx_for(gid)
+        ws_dir = (
+            target_ctx.workspace.root
+            if target_ctx.workspace is not None
+            else target_ctx.settings.workspace_dir
+        )
+        overrides_in = body.get("overrides") if isinstance(body.get("overrides"), dict) else body
+        replace = bool(body.get("replace", False))
+        saved = save_group_profile(ws_dir, overrides_in, merge=not replace)
+        global_settings = (
+            self._app_controller.settings
+            if self._app_controller is not None and hasattr(self._app_controller, "settings")
+            else self._ctx.settings
+        )
+        apply_group_profile_live(target_ctx, global_settings, saved)
+        out = self._get_group_profile_payload(target_ctx.group_id)
+        out["ok"] = True
+        return out
+
+    def _set_group_mode(self, body: dict[str, Any], group_id: str | None = None) -> dict[str, Any]:
+        if "shadow_mode" not in body:
+            raise ValueError("缺少 shadow_mode 参数")
+        gid = str(body.get("group") or "").strip() or group_id
+        target_ctx = self._ctx_for(gid)
+        ws_dir = (
+            target_ctx.workspace.root
+            if target_ctx.workspace is not None
+            else target_ctx.settings.workspace_dir
+        )
+        val = body["shadow_mode"]
+        saved = save_group_profile(ws_dir, {"shadow_mode": None if val is None else bool(val)}, merge=True)
+        global_settings = (
+            self._app_controller.settings
+            if self._app_controller is not None and hasattr(self._app_controller, "settings")
+            else self._ctx.settings
+        )
+        apply_group_profile_live(target_ctx, global_settings, saved)
+        return {
+            "ok": True,
+            "group_id": target_ctx.group_id,
+            "shadow_mode": bool(target_ctx.settings.shadow_mode),
+        }
+
+    def _set_group_mute(self, body: dict[str, Any], group_id: str | None = None) -> dict[str, Any]:
+        if "muted" not in body:
+            raise ValueError("缺少 muted 布尔参数")
+        gid = str(body.get("group") or "").strip() or group_id
+        target_ctx = self._ctx_for(gid)
+        target_ctx.muted = bool(body["muted"])
+        return {
+            "ok": True,
+            "group_id": target_ctx.group_id,
+            "muted": bool(target_ctx.muted),
+        }
+
     def _build_status_payload(self, group_id: str | None = None) -> dict[str, Any]:
         ctrl = self._app_controller
         if ctrl is not None:
@@ -682,7 +787,8 @@ class LocalWebConsole:
             if isinstance(proxied, dict):
                 proxied["console_url"] = self.url
                 return proxied
-            self._ctx.settings.shadow_mode = bool(ctrl.get_shadow_mode())
+            if "shadow_mode" not in load_group_profile(self._ctx.settings.workspace_dir):
+                self._ctx.settings.shadow_mode = bool(ctrl.get_shadow_mode())
         all_ctxs = self._all_contexts()
         ctx = all_ctxs.get((group_id or "").strip(), self.ctx)
         snap = build_status_snapshot(ctx).to_dict()
@@ -706,7 +812,9 @@ class LocalWebConsole:
         }
         snap["console_url"] = self.url
         snap["groups"] = list(all_ctxs.keys())
+        snap["groups_meta"] = self._groups_meta_list(all_ctxs)
         snap["active_group"] = ctx.group_id
+        snap["group_alias"] = ctx.group_alias
         snap["assets"] = get_assets_status(self._workspace().root)
         return snap
 
@@ -725,7 +833,7 @@ class LocalWebConsole:
             days=window_days,
         )
         summary["daily_trend"] = build_daily_trend(
-            self.ctx.settings.shadow_log_path,
+            target_ctx.settings.shadow_log_path,
             days=window_days,
         )
         return summary
@@ -861,6 +969,17 @@ class LocalWebConsole:
 
                     group_q = (qs.get("group") or [""])[0].strip() or None
 
+                    if path == "/api/groups":
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {"items": console._groups_meta_list(console._all_contexts())},
+                        )
+                        return
+
+                    if path == "/api/group/profile":
+                        self._send_json(HTTPStatus.OK, console._get_group_profile_payload(group_q))
+                        return
+
                     if path == "/api/status":
                         self._send_json(HTTPStatus.OK, console._build_status_payload(group_q))
                         return
@@ -908,6 +1027,10 @@ class LocalWebConsole:
                         self._send_json(HTTPStatus.OK, {"count": len(files), "items": files})
                         return
 
+                    if path == "/api/group/profile":
+                        body = self._read_json_body()
+                        self._send_json(HTTPStatus.OK, console._save_group_profile_payload(body, group_q))
+                        return
                     if path == "/api/memory/file":
                         rel = (qs.get("path") or [""])[0]
                         self._send_json(HTTPStatus.OK, console._read_memory_file(rel, group_q))
@@ -943,6 +1066,10 @@ class LocalWebConsole:
                 qs = parse_qs(parsed.query)
                 group_q = (qs.get("group") or [""])[0].strip() or None
                 try:
+                    if path == "/api/group/profile":
+                        body = self._read_json_body()
+                        self._send_json(HTTPStatus.OK, console._save_group_profile_payload(body, group_q))
+                        return
                     if path == "/api/memory/file":
                         body = self._read_json_body()
                         rel = str(body.get("path") or "")
@@ -1039,6 +1166,16 @@ class LocalWebConsole:
                         )
                         return
 
+                    if path == "/api/group/mode":
+                        body = self._read_json_body()
+                        self._send_json(HTTPStatus.OK, console._set_group_mode(body, group_q))
+                        return
+
+                    if path == "/api/group/mute":
+                        body = self._read_json_body()
+                        self._send_json(HTTPStatus.OK, console._set_group_mute(body, group_q))
+                        return
+
                     if path == "/api/decisions/mark-bad":
                         body = self._read_json_body()
                         if group_q and "group" not in body:
@@ -1084,7 +1221,12 @@ class LocalWebConsole:
                             self._send_json(HTTPStatus.OK, ctrl.clear_logs())
                             return
                         if path == "/api/app/open-folder":
-                            self._send_json(HTTPStatus.OK, ctrl.open_memory_folder())
+                            body = self._read_json_body()
+                            gid = str(body.get("group") or "").strip() or group_q
+                            self._send_json(HTTPStatus.OK, ctrl.open_memory_folder(group_id=gid))
+                            return
+                        if path == "/api/app/restart-llbot":
+                            self._send_json(HTTPStatus.OK, ctrl.restart_managed_llbot())
                             return
                         if path == "/api/app/open-llbot":
                             self._send_json(HTTPStatus.OK, ctrl.open_llbot())

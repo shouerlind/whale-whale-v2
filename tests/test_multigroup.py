@@ -550,3 +550,138 @@ def test_settings_store_unified_group_ids_preserves_root_path(tmp_path: Path) ->
 
     safe = read_safe_settings(env_file, tmp_path / "workspace", fallback=live)
     assert safe["values"]["group_ids"] == "100001, 100002, 100003"
+
+
+def test_group_profile_api_hot_reload_and_per_group_mode_mute(tmp_path: Path) -> None:
+    s_main = Settings(
+        _env_file=None,
+        group_id="100001",
+        extra_group_ids="100002",
+        shadow_mode=False,
+        max_replies_per_hour=8,
+        max_replies_per_day=70,
+        workspace_dir=tmp_path / "workspace",
+        l0_db_path=tmp_path / "data" / "v2_l0.db",
+        shadow_log_path=tmp_path / "data" / "shadow_log.jsonl",
+        snapshots_dir=tmp_path / "data" / "snapshots",
+        web_console_enabled=True,
+        web_console_host="127.0.0.1",
+        web_console_port=0,
+    )
+    ws_main = MemoryWorkspace(s_main.workspace_dir)
+    ws_main.ensure_initialized()
+    l0_main = L0Store(s_main.l0_db_path)
+    ctx_main = GroupContext(s_main, l0_main, workspace=ws_main)
+
+    s_sub = s_main.for_group("100002")
+    ws_sub = MemoryWorkspace(s_sub.workspace_dir, shared_soul_path=ws_main.root / "SOUL.md")
+    ws_sub.ensure_initialized()
+    l0_sub = L0Store(s_sub.l0_db_path)
+    ctx_sub = GroupContext(s_sub, l0_sub, workspace=ws_sub)
+
+    console = LocalWebConsole(ctx_main, extra_contexts={"100002": ctx_sub}, port=0)
+    assert console.start()
+    base = console.url
+    try:
+        # 仅给 100002 单独配置备注、影子模式、工具机器人与节律，不影响 100001
+        res = _http_json(
+            f"{base}/api/group/profile",
+            method="PUT",
+            body={
+                "group": "100002",
+                "overrides": {
+                    "alias": "熟人小群",
+                    "shadow_mode": True,
+                    "max_replies_per_hour": 5,
+                    "silent_bot_nicknames": "抽签姬,播报娘",
+                    "silent_bot_user_ids": "500001,500002",
+                },
+            },
+        )
+        assert res["ok"] is True
+        assert ctx_sub.group_alias == "熟人小群"
+        assert ctx_sub.settings.shadow_mode is True
+        assert ctx_sub.rate_fuse.max_per_hour == 5
+        assert ctx_sub.peer_guard.is_peer_bot("抽签姬", "500001") is True
+        # 100001 完全不受影响
+        assert ctx_main.settings.shadow_mode is False
+        assert ctx_main.rate_fuse.max_per_hour == 8
+        assert ctx_main.peer_guard.is_peer_bot("抽签姬", "500001") is False
+
+        # 单群一键闭麦仅影响目标群
+        _http_json(f"{base}/api/group/mute", method="POST", body={"group": "100002", "muted": True})
+        assert ctx_sub.muted is True
+        assert ctx_main.muted is False
+
+        # /api/groups 返回全部平等群速览元数据
+        fleet = _http_json(f"{base}/api/groups")["items"]
+        g2 = next(x for x in fleet if x["group_id"] == "100002")
+        assert g2["alias"] == "熟人小群"
+        assert g2["shadow_mode"] is True
+        assert g2["muted"] is True
+        assert g2["has_overrides"] is True
+
+        # 重启后 Settings.for_group("100002") 自动持久化恢复覆盖配置
+        reloaded = s_main.for_group("100002")
+        assert reloaded.shadow_mode is True
+        assert reloaded.max_replies_per_hour == 5
+        assert "500001" in reloaded.silent_peer_bot_ids
+    finally:
+        console.stop()
+        l0_main.close()
+        l0_sub.close()
+
+
+def test_desktop_supervisor_exposes_qq_offline_instead_of_fake_green_light(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from whale2.desktop.supervisor import DesktopSupervisor
+    from whale2.runtime.health import HealthMonitor
+
+    s = Settings(
+        _env_file=None,
+        group_id="100001",
+        llm_base_url="http://127.0.0.1:3425/v1",
+        onebot_ws_url="ws://127.0.0.1:3001",
+        workspace_dir=tmp_path / "workspace",
+    )
+    sup = DesktopSupervisor(tmp_path, s, probe_fn=lambda _h, _p: True)
+    hm = HealthMonitor()
+    hm.record_qq_online_status(online=False, detail="QQ 已离线")
+    fake_ctx = SimpleNamespace(health=hm, settings=s)
+    sup._embedded = SimpleNamespace(
+        is_alive=lambda: True,
+        context=fake_ctx,
+        contexts={"100001": fake_ctx},
+        error=None,
+    )  # type: ignore[assignment]
+
+    state = sup.get_state()
+    assert state["qq_online"] is False
+    assert state["needs_llbot_login"] is True
+    assert state["phase"] == "waiting_llbot_login"
+    assert state["steps"][1]["state"] == "error"
+
+
+def test_extract_json_recovers_garbled_header_and_proportional_day_budget() -> None:
+    from datetime import datetime, timedelta, timezone
+
+    from whale2.llm import extract_json_object
+    from whale2.runtime.guards import RateFuse
+
+    # 复现 2026-12-21 04:05 真实睡眠批次元凶：开头多花括号+乱码字+U+FFFD
+    broken = '{\n忒{\n  "new_jargon": [\n    {"term":\ufffd "外挂测试", "meaning": "调侃"}\n  ]\n}'
+    parsed = extract_json_object(broken)
+    assert parsed["new_jargon"][0]["term"] == "外挂测试"
+
+    # 日间 10.5 小时大配额按 65% 分配（70 -> 46），不会在 35 条就提前熄火，晚间仍保底 24+
+    cst = timezone(timedelta(hours=8))
+    day_ts = datetime(2026, 12, 21, 10, 0, tzinfo=cst).timestamp()
+    evening_ts = datetime(2026, 12, 21, 19, 0, tzinfo=cst).timestamp()
+    fuse = RateFuse(max_per_hour=60, max_per_day=70, min_gap_seconds=0.0)
+    for i in range(45):
+        fuse.record_sent(day_ts + i, is_proactive=True)
+    assert fuse.check_reason(day_ts + 50) is None
+    fuse.record_sent(day_ts + 50, is_proactive=True)
+    assert fuse.check_reason(day_ts + 60) == "period_limit"
+    assert fuse.check_reason(evening_ts) is None

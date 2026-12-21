@@ -125,16 +125,20 @@ class Settings(BaseSettings):
         return ([primary] if primary else []) + self.extra_group_id_list
 
     def for_group(self, group_id: str) -> Settings:
-        """为指定群生成物理隔离的路径配置（主群保持原路径零迁移，副群落独立子目录）。"""
+        """为指定群生成物理隔离的路径配置并叠加该群独立的 group_profile.json 覆写。"""
+        from whale2.runtime.group_profile import apply_group_profile_to_settings, load_group_profile
+
         gid = group_id.strip()
         if not gid or gid == self.group_id.strip():
-            return self
+            overrides = load_group_profile(self.workspace_dir)
+            return apply_group_profile_to_settings(self, overrides) if overrides else self
         data_group_dir = self.l0_db_path.parent / "groups" / gid
-        return self.model_copy(
+        sub_ws = self.workspace_dir / "GROUPS" / gid
+        base = self.model_copy(
             update={
                 "group_id": gid,
                 "extra_group_ids": "",
-                "workspace_dir": self.workspace_dir / "GROUPS" / gid,
+                "workspace_dir": sub_ws,
                 "l0_db_path": data_group_dir / "v2_l0.db",
                 "shadow_log_path": data_group_dir / "shadow_log.jsonl",
                 "snapshots_dir": data_group_dir / "snapshots",
@@ -142,6 +146,8 @@ class Settings(BaseSettings):
                 "breeze_checkin_enabled": False,
             }
         )
+        overrides = load_group_profile(sub_ws)
+        return apply_group_profile_to_settings(base, overrides) if overrides else base
 
     @property
     def peer_bot_names(self) -> set[str]:

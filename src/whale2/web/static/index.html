@@ -581,6 +581,63 @@
       margin-right: 4px;
     }
 
+    /* ---- 多群平等速览卡片栏（适配 2~N 群） ---- */
+    .fleet-strip {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+      gap: 10px;
+    }
+    .fleet-card {
+      text-align: left;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      border-radius: 15px;
+      padding: 11px 14px;
+      cursor: pointer;
+      color: var(--ink);
+      box-shadow: var(--shadow-sm);
+      transition: all 0.16s ease;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .fleet-card:hover {
+      border-color: var(--border-strong);
+      transform: translateY(-1px);
+    }
+    .fleet-card.active {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      box-shadow: 0 0 0 2px var(--accent-soft);
+    }
+    .fleet-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 13px;
+      font-weight: 800;
+    }
+    .fleet-tags {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+    .fleet-meta {
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+    .section-divider {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12.5px;
+      font-weight: 800;
+      color: var(--muted);
+      padding: 4px 2px 0;
+    }
+
     /* ---- 鲸鲸大立绘看板 + 核心指标 Hero 区 ---- */
     .hero-showcase {
       display: grid;
@@ -1295,8 +1352,8 @@
         </div>
         <div class="top-actions">
           <select class="input" id="groupSwitcher" style="display:none;width:auto;min-width:165px;padding:5px 10px;font-size:12.5px;" title="切换查看或编辑不同群聊的独立记忆与状态"></select>
-          <span class="pill warn clickable" id="modeBadge" title="点击切换影子/正式模式">● 检测中</span>
-          <span class="pill neutral" id="muteBadge">声音：-</span>
+          <span class="pill warn clickable" id="modeBadge" title="点击切换当前群的影子/正式发言模式（立即生效）">● 检测中</span>
+          <span class="pill neutral clickable" id="muteBadge" title="点击切换当前群的临时闭麦/开麦状态（仅影响当前群）">声音：-</span>
           <span class="pill accent clickable" id="pendingBadge" title="点击进入习惯审批">待审习惯：0</span>
           <label style="font-size:12px;color:var(--muted);display:inline-flex;align-items:center;gap:4px;cursor:pointer;">
             <input type="checkbox" id="autoRefresh" checked /> 自动刷新
@@ -1327,6 +1384,7 @@
             <div class="quick-login-list" id="inlineQuickList"></div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
               <button class="btn" id="inlineRefreshQrBtn" type="button">🔄 刷新二维码</button>
+              <button class="btn" id="inlineRestartLlbotBtn" type="button">⚡ 重启无头 QQ</button>
               <button class="btn" id="inlineOpenModalBtn" type="button">🔍 账号详情</button>
             </div>
           </div>
@@ -1335,6 +1393,7 @@
 
       <!-- Tab 1: 总览控制台 -->
       <section class="tab-panel active" id="tab-overview">
+        <section class="fleet-strip" id="fleetStrip" style="display:none;" aria-label="全部托管群速览"></section>
         <section class="hero-showcase" id="heroShowcase">
           <aside class="mascot-card" aria-label="鲸鲸立绘看板">
             <div class="mascot-frame">
@@ -1465,6 +1524,9 @@
               </div>
             </div>
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <select class="term-search" id="logGroupFilter" style="width:auto;min-width:130px;display:none;" title="按群聊过滤日志">
+                <option value="">全部群聊</option>
+              </select>
               <input class="term-search" id="logSearchInput" type="text" placeholder="过滤日志关键字…" />
               <label style="font-size:12px;color:#94a3b8;display:inline-flex;align-items:center;gap:4px;cursor:pointer;">
                 <input type="checkbox" id="logAutoScroll" checked /> 自动滚底
@@ -1593,6 +1655,106 @@
             </div>
           </div>
           <input type="file" id="assetFileInput" accept="image/png,image/jpeg,image/webp,image/x-icon,.ico" style="display:none;" />
+        </div>
+
+        <!-- 分群独立配置（按群隔离，立即生效，未来 2~N 群平滑扩展） -->
+        <div class="card" id="groupProfileCard">
+          <div class="card-title">
+            <span>🏘️ 分群独立配置（立即生效 · 留空/选「跟随全局」即自动继承下方全局默认）</span>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <select class="input" id="gpGroupSelector" style="width:auto;min-width:160px;padding:4px 10px;font-size:12px;"></select>
+              <button class="btn" id="gpResetBtn" type="button">↺ 全部跟随全局</button>
+              <button class="btn primary" id="gpSaveBtn" type="button">💾 保存本群配置</button>
+            </div>
+          </div>
+          <div class="field-grid" style="margin-top:12px;">
+            <div class="field">
+              <label for="gp_alias">群备注名（仅展示，方便多群辨认）</label>
+              <input class="input" id="gp_alias" type="text" placeholder="例如：熟人小群 / 技术吹水群" />
+            </div>
+            <div class="field">
+              <label for="gp_shadow_mode">本群发言模式</label>
+              <select class="input" id="gp_shadow_mode">
+                <option value="">跟随全局默认</option>
+                <option value="false">正式发言（会往本群发消息）</option>
+                <option value="true">影子旁听（本群只看不发）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="gp_min_gap_seconds">本群主动最小间隔（秒）</label>
+              <input class="input" id="gp_min_gap_seconds" type="number" step="1" min="0" placeholder="留空跟随全局" />
+            </div>
+            <div class="field">
+              <label for="gp_max_replies_per_hour">本群每小时主动上限</label>
+              <input class="input" id="gp_max_replies_per_hour" type="number" step="1" min="0" placeholder="留空跟随全局" />
+            </div>
+            <div class="field">
+              <label for="gp_max_replies_per_day">本群每日主动上限</label>
+              <input class="input" id="gp_max_replies_per_day" type="number" step="1" min="0" placeholder="留空跟随全局" />
+            </div>
+            <div class="field">
+              <label for="gp_proactive_enabled">本群冷场冒泡</label>
+              <select class="input" id="gp_proactive_enabled">
+                <option value="">跟随全局默认</option>
+                <option value="true">开启</option>
+                <option value="false">关闭</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="gp_proactive_silence_minutes">本群冷场静默阈值（分钟）</label>
+              <input class="input" id="gp_proactive_silence_minutes" type="number" step="1" min="5" placeholder="留空跟随全局" />
+            </div>
+            <div class="field">
+              <label for="gp_proactive_max_per_day">本群每日冷场上限</label>
+              <input class="input" id="gp_proactive_max_per_day" type="number" step="1" min="0" placeholder="留空跟随全局" />
+            </div>
+            <div class="field">
+              <label for="gp_vision_enabled">本群多模态看图</label>
+              <select class="input" id="gp_vision_enabled">
+                <option value="">跟随全局默认</option>
+                <option value="true">开启</option>
+                <option value="false">关闭</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="gp_web_lookup_enabled">本群后台联网查梗</label>
+              <select class="input" id="gp_web_lookup_enabled">
+                <option value="">跟随全局默认</option>
+                <option value="true">开启</option>
+                <option value="false">关闭</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="gp_voice_enabled">本群偶发语音条</label>
+              <select class="input" id="gp_voice_enabled">
+                <option value="">跟随全局默认</option>
+                <option value="true">开启</option>
+                <option value="false">关闭</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="gp_bot_nicknames">本群其他聊天机器人昵称（逗号分隔）</label>
+              <input class="input" id="gp_bot_nicknames" type="text" placeholder="留空跟随全局；填 - 表示覆盖为空" />
+            </div>
+            <div class="field">
+              <label for="gp_bot_user_ids">本群其他聊天机器人 QQ（逗号分隔）</label>
+              <input class="input" id="gp_bot_user_ids" type="text" placeholder="留空跟随全局" />
+            </div>
+            <div class="field">
+              <label for="gp_silent_bot_nicknames">本群播报/工具机器人昵称（逗号分隔）</label>
+              <input class="input" id="gp_silent_bot_nicknames" type="text" placeholder="留空跟随全局" />
+            </div>
+            <div class="field">
+              <label for="gp_silent_bot_user_ids">本群播报/工具机器人 QQ（逗号分隔）</label>
+              <input class="input" id="gp_silent_bot_user_ids" type="text" placeholder="留空跟随全局" />
+            </div>
+          </div>
+          <div class="metric-sub" id="gpStatusHint" style="margin-top:8px;">配置保存在该群独立目录的 <code>group_profile.json</code> 中，绝不互相干扰。</div>
+        </div>
+
+        <div class="section-divider">
+          <span>🌐 全局引擎与默认配置（所有群共享 · 写入本机 .env）</span>
+          <span>未在上方单独覆写的群将自动继承这里的默认值</span>
         </div>
 
         <div class="settings-grid">
@@ -1798,6 +1960,7 @@
           <div class="quick-login-list" id="qqModalQuickList"></div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
             <button class="btn" id="qqModalRefreshBtn" type="button">🔄 刷新状态 / 二维码</button>
+            <button class="btn" id="qqModalRestartLlbotBtn" type="button">⚡ 重启无头 QQ 内核</button>
             <button class="btn danger" id="qqModalLogoutBtn" type="button" style="display:none;">退出当前账号</button>
           </div>
         </div>
@@ -1837,6 +2000,8 @@
     let pendingBadEntry = null;
     let selectedGroup = "";
     let availableGroups = [];
+    let groupsMeta = [];
+    let currentGroupStatus = null;
 
     function withGroup(url) {
       if (!selectedGroup) return url;
@@ -1844,28 +2009,111 @@
       return `${url}${sep}group=${encodeURIComponent(selectedGroup)}`;
     }
 
-    function syncGroupSwitcher(groups, activeGroup) {
+    function formatGroupLabel(gid) {
+      const m = groupsMeta.find(x => x.group_id === gid);
+      if (m && m.alias) return `${m.alias} (${gid})`;
+      return `群 ${gid}`;
+    }
+
+    function selectActiveGroup(gid, { silent = false } = {}) {
+      if (!gid || gid === selectedGroup) return;
+      selectedGroup = gid;
+      if ($("groupSwitcher")) $("groupSwitcher").value = gid;
+      if ($("gpGroupSelector")) $("gpGroupSelector").value = gid;
+      currentMemoryPath = "";
+      currentSnapshotId = "";
+      $("snapDiffTitle").textContent = "请选择左侧快照查看差异";
+      $("snapDiffBody").innerHTML = '<div class="empty">点击任意快照，查看与当前记忆台的逐行对比。</div>';
+      $("restoreAllBtn").disabled = true;
+      if (!silent) showToast(`已切换到 ${formatGroupLabel(gid)}`);
+      loadOverview();
+      if (currentTab === "memory") loadMemoryFiles();
+      if (currentTab === "habits") loadHabits();
+      if (currentTab === "snapshots") loadSnapshots();
+      if (currentTab === "settings") loadGroupProfile();
+    }
+
+    function syncGroupSwitcher(groups, activeGroup, metaList) {
+      if (Array.isArray(metaList) && metaList.length) {
+        groupsMeta = metaList;
+      }
       if (!Array.isArray(groups) || !groups.length) return;
       const clean = groups.map(g => String(g || "").trim()).filter(Boolean);
       const sel = $("groupSwitcher");
-      if (!sel) return;
-      const changed = clean.join(",") !== availableGroups.join(",");
+      const gpSel = $("gpGroupSelector");
+      const logSel = $("logGroupFilter");
+      const labelSig = clean.map(g => `${g}:${formatGroupLabel(g)}`).join("|");
+      const prevSig = sel ? (sel.dataset.sig || "") : "";
       availableGroups = clean;
       if (clean.length <= 1) {
-        selectedGroup = "";
-        sel.style.display = "none";
+        selectedGroup = clean[0] || "";
+        if (sel) sel.style.display = "none";
+        if (logSel) logSel.style.display = "none";
+      } else {
+        if (!selectedGroup || !clean.includes(selectedGroup)) {
+          selectedGroup = (activeGroup && clean.includes(activeGroup)) ? activeGroup : clean[0];
+        }
+        if (sel && (labelSig !== prevSig || sel.options.length !== clean.length)) {
+          sel.innerHTML = clean.map(gid =>
+            `<option value="${esc(gid)}">${esc(formatGroupLabel(gid))}</option>`
+          ).join("");
+          sel.dataset.sig = labelSig;
+        }
+        if (sel) {
+          sel.value = selectedGroup;
+          sel.style.display = "inline-block";
+        }
+        if (logSel && (labelSig !== (logSel.dataset.sig || ""))) {
+          const curLogVal = logSel.value;
+          logSel.innerHTML = `<option value="">全部群聊</option>` + clean.map(gid =>
+            `<option value="${esc(gid)}">${esc(formatGroupLabel(gid))}</option>`
+          ).join("");
+          logSel.value = curLogVal;
+          logSel.dataset.sig = labelSig;
+        }
+        if (logSel) logSel.style.display = "inline-block";
+      }
+      if (gpSel && (labelSig !== (gpSel.dataset.sig || "") || gpSel.options.length !== clean.length)) {
+        gpSel.innerHTML = clean.map(gid =>
+          `<option value="${esc(gid)}">${esc(formatGroupLabel(gid))}</option>`
+        ).join("");
+        gpSel.dataset.sig = labelSig;
+      }
+      if (gpSel && selectedGroup) gpSel.value = selectedGroup;
+      renderFleetStrip();
+    }
+
+    function renderFleetStrip() {
+      const strip = $("fleetStrip");
+      if (!strip) return;
+      if (!Array.isArray(groupsMeta) || groupsMeta.length <= 1) {
+        strip.style.display = "none";
         return;
       }
-      if (!selectedGroup || !clean.includes(selectedGroup)) {
-        selectedGroup = (activeGroup && clean.includes(activeGroup)) ? activeGroup : clean[0];
-      }
-      if (changed || sel.options.length !== clean.length) {
-        sel.innerHTML = clean.map((gid) =>
-          `<option value="${esc(gid)}">群 ${esc(gid)}</option>`
-        ).join("");
-      }
-      sel.value = selectedGroup;
-      sel.style.display = "inline-block";
+      strip.style.display = "grid";
+      strip.innerHTML = groupsMeta.map(g => {
+        const active = g.group_id === selectedGroup ? "active" : "";
+        const modeTag = g.shadow_mode
+          ? '<span class="pill warn" style="padding:1px 7px;font-size:11px;">影子</span>'
+          : '<span class="pill ok" style="padding:1px 7px;font-size:11px;">正式</span>';
+        const muteTag = g.muted
+          ? '<span class="pill bad" style="padding:1px 7px;font-size:11px;">闭麦</span>'
+          : "";
+        const customTag = g.has_overrides
+          ? '<span class="pill accent" style="padding:1px 7px;font-size:11px;">独立配</span>'
+          : "";
+        const title = g.alias ? `${g.alias}` : `群 ${g.group_id}`;
+        const subId = g.alias ? `群 ${g.group_id} · ` : "";
+        return `
+          <button class="fleet-card ${active}" type="button" onclick="selectActiveGroup('${esc(g.group_id)}')">
+            <div class="fleet-head">
+              <span>${esc(title)}</span>
+              <span class="fleet-tags">${modeTag}${muteTag}${customTag}</span>
+            </div>
+            <div class="fleet-meta">${esc(subId)}今日 ${g.sent_today} 条 · 小时 ${g.proactive_hour_used}/${g.proactive_hour_limit} · 群友 ${g.people_count} · 待审 ${g.pending_habits_count}</div>
+          </button>
+        `;
+      }).join("");
     }
 
     // 实时日志状态
@@ -1993,7 +2241,9 @@
       $("navSetupBadge").style.display = app.needs_setup ? "inline-block" : "none";
 
       const mpOk = Boolean(app.services && app.services.magpie && app.services.magpie.ok);
-      const llOk = Boolean(app.services && app.services.llbot && app.services.llbot.ok);
+      const llPortOk = Boolean(app.services && app.services.llbot && app.services.llbot.ok);
+      const qqOffline = app.qq_online === false;
+      const llOk = llPortOk && !qqOffline;
       const wRun = Boolean(app.whale_running);
       const headlessTag = Boolean(app.llbot_headless_managed || app.llbot_headless_available);
       $("refreshShortcutsBtn").style.display = app.standalone ? "none" : "";
@@ -2004,16 +2254,20 @@
 
       $("ledMagpie").className = "led " + (mpOk ? "ok" : (app.bootstrapping ? "warn" : "bad"));
       $("txtMagpie").textContent = directModel ? "直连" : (mpOk ? "在线" : (app.bootstrapping ? "拉起中" : "未启动"));
-      $("ledLlbot").className = "led " + (llOk ? "ok" : (app.needs_llbot_login || app.bootstrapping ? "warn" : "bad"));
-      $("txtLlbot").textContent = llOk ? (app.llbot_headless_managed ? "无头在线" : "已连接") : (app.needs_llbot_login ? "待扫码" : "未连接");
+      $("ledLlbot").className = "led " + (llOk ? "ok" : (qqOffline ? "bad" : (app.needs_llbot_login || app.bootstrapping ? "warn" : "bad")));
+      $("txtLlbot").textContent = llOk
+        ? (app.llbot_headless_managed ? "无头在线" : "已连接")
+        : (qqOffline ? "QQ 已掉线" : (app.needs_llbot_login ? "待扫码" : "未连接"));
       $("ledWhale").className = "led " + (wRun ? "ok" : (app.bootstrapping ? "warn" : "bad"));
       $("txtWhale").textContent = wRun ? "运行中" : (app.bootstrapping ? "唤醒中" : "已停止");
       $("dockPidText").textContent = wRun && app.whale_pid ? `PID ${app.whale_pid}` : (app.phase || "-");
-      $("whaleAvatar").classList.toggle("breathing", wRun);
+      $("whaleAvatar").classList.toggle("breathing", wRun && !qqOffline);
       $("logsLiveDot").style.display = wRun ? "inline-block" : "none";
-      $("sidebarSub").textContent = wRun
-        ? (app.shadow_mode ? "影子旁听中 · 不发群" : "正式陪聊中 · 在线")
-        : (app.needs_llbot_login ? "等待 QQ 扫码登录…" : (app.bootstrapping ? "正在自动唤醒…" : "已待机 · 点此一键启动"));
+      $("sidebarSub").textContent = qqOffline
+        ? "QQ 已掉线 · 请重新登录"
+        : (wRun
+          ? (app.shadow_mode ? "影子旁听中 · 不发群" : "正式陪聊中 · 在线")
+          : (app.needs_llbot_login ? "等待 QQ 扫码登录…" : (app.bootstrapping ? "正在自动唤醒…" : "已待机 · 点此一键启动")));
       $("mascotMood").textContent = wRun
         ? (app.shadow_mode ? "🫧 先偷偷旁听不插嘴啦" : "🐋 正在群里暗中观察…")
         : (app.needs_llbot_login ? "📱 扫个码鲸鲸就能进群啦" : (app.bootstrapping ? "🌊 正在努力醒来中…" : "💤 先抱盆歇会儿～"));
@@ -2222,6 +2476,51 @@
       );
     }
 
+    async function toggleCurrentGroupShadowAction() {
+      if (!currentGroupStatus) return;
+      const targetShadow = !currentGroupStatus.shadow_mode;
+      const gid = selectedGroup || currentGroupStatus.group_id;
+      const gLabel = formatGroupLabel(gid);
+      const label = targetShadow ? "影子旁听（本群只看不发）" : "正式发言（本群正常陪聊）";
+      if (!confirm(`确定将 ${gLabel} 切换为「${label}」吗？（立即生效，不影响其他群）`)) return;
+      try {
+        await apiJson(withGroup("/api/group/mode"), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ group: gid, shadow_mode: targetShadow }),
+        });
+        showToast(`${gLabel} 已切换为 ${label}`);
+        await Promise.all([loadAppState(), loadOverview()]);
+        if (currentTab === "settings") loadGroupProfile();
+      } catch (err) {
+        showToast("切换本群模式失败：" + err.message);
+      }
+    }
+
+    async function toggleCurrentGroupMuteAction() {
+      if (!currentGroupStatus) return;
+      const targetMuted = !currentGroupStatus.muted;
+      const gid = selectedGroup || currentGroupStatus.group_id;
+      const gLabel = formatGroupLabel(gid);
+      try {
+        await apiJson(withGroup("/api/group/mute"), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ group: gid, muted: targetMuted }),
+        });
+        showToast(`${gLabel} 已${targetMuted ? "临时闭麦（只记不发）" : "恢复正常开麦"}`);
+        await loadOverview();
+      } catch (err) {
+        showToast("切换闭麦状态失败：" + err.message);
+      }
+    }
+
+    async function restartHeadlessLlbotAction() {
+      if (!confirm("确定重启后台无头 QQ 内核吗？（用于恢复 QQ 掉线或签名卡死，鲸鲸大脑会保持运行并自动重连）")) return;
+      await doAppAction("/api/app/restart-llbot", {}, "正在重启无头 QQ 内核…");
+      setTimeout(() => loadQqLoginPanel(true), 2000);
+    }
+
     $("heroToggleBtn").addEventListener("click", () => {
       if (!currentAppState) return;
       if (currentAppState.whale_running || currentAppState.bootstrapping || currentAppState.needs_llbot_login) {
@@ -2232,13 +2531,16 @@
     });
     $("heroRestartBtn").addEventListener("click", () => doAppAction("/api/app/restart", {}, "正在重启鲸鲸…"));
     $("dockModeBtn").addEventListener("click", toggleShadowModeAction);
-    $("modeBadge").addEventListener("click", toggleShadowModeAction);
+    $("modeBadge").addEventListener("click", toggleCurrentGroupShadowAction);
+    $("muteBadge").addEventListener("click", toggleCurrentGroupMuteAction);
     $("dockLlbotBtn").addEventListener("click", openQqLoginModal);
     $("svcLlbot").addEventListener("click", openQqLoginModal);
     $("bannerLlbotBtn").addEventListener("click", openQqLoginModal);
     $("inlineOpenModalBtn").addEventListener("click", openQqLoginModal);
     $("inlineRefreshQrBtn").addEventListener("click", refreshQqQrAction);
+    $("inlineRestartLlbotBtn").addEventListener("click", restartHeadlessLlbotAction);
     $("qqModalRefreshBtn").addEventListener("click", () => loadQqLoginPanel(true));
+    $("qqModalRestartLlbotBtn").addEventListener("click", restartHeadlessLlbotAction);
     $("qqModalCloseBtn").addEventListener("click", closeQqLoginModal);
     $("qqLoginModal").addEventListener("click", (e) => {
       if (e.target === $("qqLoginModal")) closeQqLoginModal();
@@ -2255,7 +2557,7 @@
       }
     });
     $("bannerRetryBtn").addEventListener("click", () => doAppAction("/api/app/start", { launch_deps: true }, "正在重新联启…"));
-    $("dockFolderBtn").addEventListener("click", () => doAppAction("/api/app/open-folder", {}, "已打开记忆目录 workspace/"));
+    $("dockFolderBtn").addEventListener("click", () => doAppAction("/api/app/open-folder", { group: selectedGroup || undefined }, `已打开 ${selectedGroup ? formatGroupLabel(selectedGroup) : ""} 记忆目录`));
     $("dockExitBtn").addEventListener("click", async () => {
       if (!confirm("确定退出鲸鲸？（由鲸鲸启动的后台无头 QQ 内核也会一并关闭）")) return;
       await doAppAction("/api/app/shutdown", {}, "鲸鲸已退出，可以关闭本窗口");
@@ -2320,9 +2622,11 @@
     }
 
     function renderStatus(s) {
-      syncGroupSwitcher(s.groups, s.active_group);
-      const multiTag = availableGroups.length > 1 ? ` · 已托管 ${availableGroups.length} 个隔离群` : "";
-      $("subtitle").textContent = `当前群 ${s.group_id}${multiTag} · ${s.self_name} · ${s.single_hop ? "单跳极速" : "两跳分离"} · 仅本机 127.0.0.1 可访问`;
+      currentGroupStatus = s;
+      syncGroupSwitcher(s.groups, s.active_group, s.groups_meta);
+      const multiTag = availableGroups.length > 1 ? ` · 共托管 ${availableGroups.length} 个平等群` : "";
+      const grpLabel = s.group_alias ? `${s.group_alias} (${s.group_id})` : `群 ${s.group_id}`;
+      $("subtitle").textContent = `当前 ${grpLabel}${multiTag} · ${s.self_name} · ${s.single_hop ? "单跳极速" : "两跳分离"} · 仅本机 127.0.0.1 可访问`;
       setPill($("modeBadge"), s.shadow_mode ? "warn" : "ok", s.shadow_mode ? "● 影子旁听" : "● 正式发言");
       setPill($("muteBadge"), s.muted ? "bad" : "neutral", s.muted ? "🔇 已闭麦" : "🔊 正常开麦");
       const pendingCount = (s.memory && s.memory.pending_habits_count) || 0;
@@ -2438,9 +2742,12 @@
     function renderLogs() {
       const body = $("terminalBody");
       const q = ($("logSearchInput").value || "").trim().toLowerCase();
+      const grpFilter = ($("logGroupFilter") && $("logGroupFilter").value) ? $("logGroupFilter").value.trim() : "";
       const filtered = logBuffer.filter(it => {
         if (activeLogTag !== "all" && it.tag !== activeLogTag) return false;
-        if (q && !String(it.text || "").toLowerCase().includes(q)) return false;
+        const txt = String(it.text || "");
+        if (grpFilter && !txt.includes(grpFilter)) return false;
+        if (q && !txt.toLowerCase().includes(q)) return false;
         return true;
       });
       if (!filtered.length) {
@@ -2475,6 +2782,7 @@
       });
     });
     $("logSearchInput").addEventListener("input", renderLogs);
+    $("logGroupFilter").addEventListener("change", renderLogs);
     $("clearLogsBtn").addEventListener("click", async () => {
       logBuffer = [];
       renderLogs();
@@ -2796,7 +3104,99 @@
       applyMascotHidden(userHid);
     }
 
+    const GP_NUM_IDS = ["min_gap_seconds", "max_replies_per_hour", "max_replies_per_day", "proactive_silence_minutes", "proactive_max_per_day"];
+    const GP_BOOL_IDS = ["shadow_mode", "proactive_enabled", "vision_enabled", "web_lookup_enabled", "voice_enabled"];
+    const GP_TEXT_IDS = ["alias", "bot_nicknames", "bot_user_ids", "silent_bot_nicknames", "silent_bot_user_ids"];
+
+    async function loadGroupProfile() {
+      try {
+        const data = await apiJson(withGroup("/api/group/profile"));
+        const ov = data.overrides || {};
+        const defs = data.defaults || {};
+        GP_TEXT_IDS.forEach(k => {
+          const el = $("gp_" + k);
+          if (!el) return;
+          if (k === "alias") {
+            el.value = ov[k] ?? "";
+          } else {
+            el.value = (k in ov) ? (ov[k] === "" ? "-" : ov[k]) : "";
+            el.placeholder = defs[k] ? `留空跟随全局（当前：${defs[k]}）` : "留空跟随全局";
+          }
+        });
+        GP_NUM_IDS.forEach(k => {
+          const el = $("gp_" + k);
+          if (!el) return;
+          el.value = (k in ov && ov[k] !== null && ov[k] !== undefined) ? String(ov[k]) : "";
+          el.placeholder = `留空跟随全局（默认 ${defs[k] ?? "-"}）`;
+        });
+        GP_BOOL_IDS.forEach(k => {
+          const el = $("gp_" + k);
+          if (!el) return;
+          if (k in ov && typeof ov[k] === "boolean") {
+            el.value = ov[k] ? "true" : "false";
+          } else {
+            el.value = "";
+          }
+          if (el.options && el.options[0]) {
+            const defLabel = k === "shadow_mode"
+              ? (defs[k] ? "影子旁听" : "正式发言")
+              : (defs[k] ? "开启" : "关闭");
+            el.options[0].textContent = `跟随全局默认（${defLabel}）`;
+          }
+        });
+        const ovCount = Object.keys(ov).filter(k => k !== "alias").length;
+        $("gpStatusHint").textContent = ovCount > 0
+          ? `群 ${data.group_id} 当前有 ${ovCount} 项独立覆盖配置（修改保存后立即热生效，无需重启）。`
+          : `群 ${data.group_id} 当前全部跟随全局默认配置；修改任意项后点击保存即对该群单独生效。`;
+      } catch (err) {
+        showToast("读取分群配置失败：" + err.message);
+      }
+    }
+
+    async function saveGroupProfile(resetAll = false) {
+      const gid = ($("gpGroupSelector") && $("gpGroupSelector").value) || selectedGroup;
+      const overrides = {};
+      if (!resetAll) {
+        GP_TEXT_IDS.forEach(k => {
+          const el = $("gp_" + k);
+          if (!el) return;
+          const v = el.value.trim();
+          if (k === "alias") {
+            overrides[k] = v || null;
+          } else if (v === "-") {
+            overrides[k] = "";
+          } else {
+            overrides[k] = v === "" ? null : v;
+          }
+        });
+        GP_NUM_IDS.forEach(k => {
+          const el = $("gp_" + k);
+          if (!el) return;
+          const v = el.value.trim();
+          overrides[k] = v === "" ? null : Number(v);
+        });
+        GP_BOOL_IDS.forEach(k => {
+          const el = $("gp_" + k);
+          if (!el) return;
+          const v = el.value;
+          overrides[k] = v === "" ? null : (v === "true");
+        });
+      }
+      try {
+        await apiJson(withGroup("/api/group/profile"), {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ group: gid || undefined, overrides, replace: resetAll }),
+        });
+        showToast(resetAll ? `已将群 ${gid} 恢复为全部跟随全局` : `已保存群 ${gid} 的独立配置并立即生效`);
+        await Promise.all([loadGroupProfile(), loadOverview()]);
+      } catch (err) {
+        showToast("保存分群配置失败：" + err.message);
+      }
+    }
+
     async function loadSettings() {
+      loadGroupProfile();
       if (!desktopMode) return;
       try {
         const data = await apiJson("/api/app/settings");
@@ -2905,18 +3305,15 @@
       }
     });
 
+    $("gpGroupSelector").addEventListener("change", (e) => {
+      if (e.target.value) selectActiveGroup(e.target.value);
+    });
+    $("gpSaveBtn").addEventListener("click", () => saveGroupProfile(false));
+    $("gpResetBtn").addEventListener("click", () => {
+      if (confirm("确定清除本群所有独立覆盖项，全部恢复跟随全局默认吗？")) saveGroupProfile(true);
+    });
     $("groupSwitcher").addEventListener("change", (e) => {
-      selectedGroup = e.target.value || "";
-      currentMemoryPath = "";
-      currentSnapshotId = "";
-      $("snapDiffTitle").textContent = "请选择左侧快照查看差异";
-      $("snapDiffBody").innerHTML = '<div class="empty">点击任意快照，查看与当前记忆台的逐行对比。</div>';
-      $("restoreAllBtn").disabled = true;
-      showToast(`已切换到群 ${selectedGroup} 的独立记忆与状态`);
-      loadOverview();
-      if (currentTab === "memory") loadMemoryFiles();
-      if (currentTab === "habits") loadHabits();
-      if (currentTab === "snapshots") loadSnapshots();
+      if (e.target.value) selectActiveGroup(e.target.value);
     });
 
     $("refreshBtn").addEventListener("click", () => {

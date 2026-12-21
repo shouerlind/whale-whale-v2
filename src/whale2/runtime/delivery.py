@@ -27,6 +27,31 @@ class DeliveryReceipt:
     sticker_file: str | None = None
 
 
+_FUSE_BLOCK_REASONS: dict[str, str] = {
+    "min_gap": "发言间隔冷却中（min_gap）",
+    "hourly_limit": "已达本小时主动上限（hourly_limit）",
+    "period_limit": "已达本时段主动预算上限（period_limit）",
+    "daily_limit": "已达今日主动上限（daily_limit）",
+}
+
+
+def record_fuse_block(ctx: GroupContext, fuse_block: str, latest_input: str) -> None:
+    """记录被节流保险丝拦截的决策，带完整输入与可读理由，消除管理台空白卡片。"""
+    ctx.record_shadow_log(
+        {
+            "ts": datetime.now(tz=CST).isoformat(),
+            "shadow_mode": ctx.settings.shadow_mode,
+            "muted": ctx.muted,
+            "delivered": False,
+            "addressed": False,
+            "action": "ignore",
+            "blocked_by": fuse_block,
+            "reason": _FUSE_BLOCK_REASONS.get(fuse_block, f"触发节流保护（{fuse_block}）"),
+            "latest_input": latest_input,
+        }
+    )
+
+
 def record_turn_decision(
     ctx: GroupContext,
     result: AgentTurnResult,
@@ -81,12 +106,13 @@ def record_turn_decision(
     ctx.record_shadow_log(entry)
 
     mode_tag = "SHADOW" if ctx.settings.shadow_mode else ("MUTED" if ctx.muted else "LIVE")
+    grp_tag = f"[群 {ctx.display_label}]" if ctx.group_id else ""
     if cold_chat:
         if result.reply:
-            print(f"[{mode_tag}][COLD][REPLY] -> {result.reply}", flush=True)
+            print(f"{grp_tag}[{mode_tag}][COLD][REPLY] -> {result.reply}", flush=True)
         else:
             print(
-                f"[{mode_tag}][COLD][{result.decision.action.value.upper()}] "
+                f"{grp_tag}[{mode_tag}][COLD][{result.decision.action.value.upper()}] "
                 f"{result.decision.reason}",
                 flush=True,
             )
@@ -97,13 +123,13 @@ def record_turn_decision(
             else ""
         )
         print(
-            f"[{mode_tag}][REPLY]{vibe_tag} ({result.planner_ms + result.replyer_ms}ms) "
+            f"{grp_tag}[{mode_tag}][REPLY]{vibe_tag} ({result.planner_ms + result.replyer_ms}ms) "
             f"<- {latest_input}\n         -> {result.reply}",
             flush=True,
         )
     else:
         print(
-            f"[{mode_tag}][{result.decision.action.value.upper()}] "
+            f"{grp_tag}[{mode_tag}][{result.decision.action.value.upper()}] "
             f"{result.decision.reason} | <- {latest_input[:60]}",
             flush=True,
         )

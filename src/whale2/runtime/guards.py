@@ -36,15 +36,49 @@ class RateFuse:
         self.max_per_hour = max_per_hour
         self.max_per_day = max_per_day
         self.min_gap_seconds = max(0.0, min_gap_seconds)
-        # 当天配额 >= 10 时自动按日间/晚间对半切分独立预算，绝不让上午把晚高峰额度花光
-        if max_per_period is not None:
-            self.max_per_period: int | None = max(1, max_per_period)
-        elif max_per_day >= 10:
-            self.max_per_period = max(1, (max_per_day + 1) // 2)
-        else:
-            self.max_per_period = None
+        self._explicit_max_per_period = max_per_period
+        self.max_per_period: int | None = None
+        self.day_period_limit: int | None = None
+        self.evening_period_limit: int | None = None
+        self._apply_period_limits()
         self._sent_ts: deque[float] = deque()
         self._last_any_sent_ts: float | None = None
+
+    def _apply_period_limits(self) -> None:
+        # 日间清醒段约 10.5 小时（07:30-18:00），晚间约 6 小时（18:00-24:00）；
+        # 大配额（>=20）按清醒时长比例分配日间 65% / 晚间 50%（仍受 daily_limit 封顶），
+        # 既避免白天热聊过早熄火，又确保晚高峰永远留有至少 35% 独立预算。
+        if self._explicit_max_per_period is not None:
+            cap = max(1, self._explicit_max_per_period)
+            self.max_per_period = cap
+            self.day_period_limit = cap
+            self.evening_period_limit = cap
+        elif self.max_per_day >= 20:
+            self.day_period_limit = max(1, round(self.max_per_day * 0.65))
+            self.evening_period_limit = max(1, round(self.max_per_day * 0.50))
+            self.max_per_period = self.day_period_limit
+        elif self.max_per_day >= 10:
+            cap = max(1, (self.max_per_day + 1) // 2)
+            self.max_per_period = cap
+            self.day_period_limit = cap
+            self.evening_period_limit = cap
+        else:
+            self.max_per_period = None
+            self.day_period_limit = None
+            self.evening_period_limit = None
+
+    def reconfigure(
+        self,
+        *,
+        max_per_hour: int,
+        max_per_day: int,
+        min_gap_seconds: float,
+    ) -> None:
+        """运行期热更新单群节流参数，不丢失已记录的发言历史。"""
+        self.max_per_hour = max_per_hour
+        self.max_per_day = max_per_day
+        self.min_gap_seconds = max(0.0, min_gap_seconds)
+        self._apply_period_limits()
 
     def _prune(self, now: float) -> None:
         day_cutoff = now - 86400.0
@@ -77,7 +111,10 @@ class RateFuse:
 
         if day_count >= self.max_per_day:
             return "daily_limit"
-        if self.max_per_period is not None and period_count >= self.max_per_period:
+        period_cap = (
+            self.evening_period_limit if cur_period == "evening" else self.day_period_limit
+        )
+        if period_cap is not None and period_count >= period_cap:
             return "period_limit"
         if hour_count >= self.max_per_hour:
             return "hourly_limit"

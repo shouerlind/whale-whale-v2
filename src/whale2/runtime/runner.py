@@ -20,7 +20,12 @@ from whale2.runtime.context import (
     CST, DAILY_COUNTERS_KEY, RATE_FUSE_STATE_KEY, SLEEP_CURSOR_KEY,
     VOICE_QUOTA_STATE_KEY, GroupContext, is_feedback_signal,
 )
-from whale2.runtime.delivery import DeliveryPipeline, DeliveryReceipt, record_turn_decision
+from whale2.runtime.delivery import (
+    DeliveryPipeline,
+    DeliveryReceipt,
+    record_fuse_block,
+    record_turn_decision,
+)
 from whale2.runtime.health import HealthMonitor
 from whale2.runtime.lock import SingleInstanceLock
 from whale2.runtime.media import MediaEnricher
@@ -257,12 +262,7 @@ class WhaleRuntime:
                 return None
             fuse_block = self.rate_fuse.check_reason()
             if fuse_block and not addressed:
-                self.ctx.record_shadow_log({
-                    "ts": datetime.now(tz=CST).isoformat(),
-                    "shadow_mode": self.settings.shadow_mode,
-                    "action": "ignore",
-                    "blocked_by": fuse_block,
-                })
+                record_fuse_block(self.ctx, fuse_block, window[-1].rendered)
                 return None
 
             if window[-1].is_self:

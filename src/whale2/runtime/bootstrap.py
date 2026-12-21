@@ -47,6 +47,7 @@ def build_runtime(
     """装配单进程全部组件并返回可运行的 WhaleRuntime 与待关闭资源句柄。"""
     from whale2.runtime.runner import WhaleRuntime
 
+    settings = settings.for_group(settings.group_id) if settings.group_id else settings
     channel = build_channel(settings)
     workspace = MemoryWorkspace(settings.workspace_dir)
     workspace.ensure_initialized()

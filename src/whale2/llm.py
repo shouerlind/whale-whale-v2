@@ -43,7 +43,7 @@ def _repair_common_json_glitches(candidate: str) -> str:
     3. 键名漏左引号或夹杂星号/中文杂字（如 `,confidence":`、`,*"angle":`、`,情绪"angle":`）；
     4. 长 JSON 行间漏逗号、字符串内裸换行、尾随逗号，以及截断未闭合括号补全。
     """
-    text = candidate.strip()
+    text = candidate.replace("\ufffd", "").strip()
     # 1. 清理逗号后夹杂多余引号再接逗号的残片（如 `",", "angle":` -> `,"angle":`）
     text = re.sub(r',\s*"\s*,\s*(?="?[A-Za-z_])', ",", text)
     # 2. 删除逗号后漏键名的空键值残片（如 `,": ""` / `,:""`）
@@ -180,10 +180,17 @@ def extract_json_object(raw: str) -> dict[str, Any]:
     if start != -1 and end != -1 and end > start:
         try:
             return _loads_with_repair(text[start : end + 1])
-        except Exception:
+        except Exception as first_exc:
+            # 兜底处理开头出现重复损坏花括号与乱码字（如 `{\n忒{\n  "new_jargon": ...`）
+            alt_pos = text.find("{", start + 1)
+            while alt_pos != -1 and alt_pos < min(end, start + 80):
+                try:
+                    return _loads_with_repair(text[alt_pos : end + 1])
+                except Exception:
+                    alt_pos = text.find("{", alt_pos + 1)
             if end < len(text) - 1:
                 return _loads_with_repair(text[start:])
-            raise
+            raise first_exc
     if start != -1:
         # 截断输出只有左花括号没有右花括号时，也走容错闭合提取
         return _loads_with_repair(text[start:])

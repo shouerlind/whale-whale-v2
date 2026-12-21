@@ -38,7 +38,7 @@ class MediaEnricher:
                 sha256_hex=sha256_hex,
                 summary=summary,
             )
-            if saved is not None:
+            if saved is not None and self.sticker_picker.last_collected_is_new:
                 print(f"[sticker] 已收录群友梗图：{saved.name} ({summary[:24]})", flush=True)
         except Exception:
             pass

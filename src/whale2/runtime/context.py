@@ -13,6 +13,7 @@ from whale2.legacy_db import ChatMessage
 from whale2.memory.life import LifeController
 from whale2.memory.store import L0Store
 from whale2.memory.workspace import MemoryWorkspace
+from whale2.runtime.group_profile import load_group_profile
 from whale2.runtime.guards import PeerBotGuard, RateFuse
 from whale2.runtime.health import HealthMonitor
 from whale2.runtime.storage import DailyShadowLogWriter, WorkspaceSnapshotManager
@@ -106,6 +107,7 @@ class GroupContext:
     ) -> None:
         self.settings = settings
         self.group_id = settings.group_id
+        self.group_alias: str = str(load_group_profile(settings.workspace_dir).get("alias") or "").strip()
         self.self_id = settings.self_id
         self.self_name = settings.self_name
         self.l0_store = l0_store
@@ -165,6 +167,10 @@ class GroupContext:
 
         self.ensure_sleep_cursor()
         self.restore_state()
+
+    @property
+    def display_label(self) -> str:
+        return f"{self.group_alias}({self.group_id})" if self.group_alias else self.group_id
 
     def _quoted(self, msg: IncomingMessage) -> ChatMessage | None:
         if not msg.reply_to:

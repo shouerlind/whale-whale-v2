@@ -63,6 +63,7 @@ def test_sticker_picker_steals_valid_memes_dedupes_and_rejects_screenshots_and_p
         sha256_hex=meme_hash,
         summary="熊猫头表情包，配文「已老实」带点无语和嘲讽",
     )
+    assert picker.last_collected_is_new is False
     assert saved_again == saved
     assert len(picker) == 2
     saved_index = json.loads((stickers_dir / "index.json").read_text(encoding="utf-8"))
@@ -70,7 +71,25 @@ def test_sticker_picker_steals_valid_memes_dedupes_and_rejects_screenshots_and_p
     assert stolen_entry["seen_count"] == 2
     assert "已老实" in stolen_entry["tags"]
 
-    # 3. 严拒隐私照 / 截图 / 二维码 / 超长手机截图 / 损坏字节
+    # 3. 严拒隐私照 / 截图 / 真人视频截图 / 公告 / 二维码 / 超长手机截图 / 损坏字节
+    for bad_idx, bad_summary in enumerate(
+        (
+            "镜头前，一位戴眼镜的年轻女生笑得很开心，字幕说感觉很被重视",
+            "OpenAI事故报告称几十个AI不干活，反而写诗",
+            "群聊笑称只因嫌贵，把 DeepSeek 绑起来抽了一上午",
+            "门上告示因断句错乱把去世纪大厦误读成讣告",
+        ),
+        start=1,
+    ):
+        assert (
+            picker.collect_meme(
+                _png_bytes(240, 240, (50 + bad_idx, 50, 50)),
+                mime="image/png",
+                sha256_hex=f"badmeme{bad_idx:08d}",
+                summary=bad_summary,
+            )
+            is None
+        )
     tall_screenshot = _png_bytes(300, 1200, (250, 250, 250))
     assert (
         picker.collect_meme(
@@ -198,3 +217,42 @@ async def test_media_enricher_auto_steals_human_meme_and_skips_self_and_peer(tmp
     summary = await enricher.enrich(human_inc, is_peer=False)
     assert summary and "离谱" in summary
     assert len(picker) == 1
+
+
+def test_sticker_picker_blocks_instant_echo_back_until_cooled_down(tmp_path: Path) -> None:
+    picker = StickerPicker(
+        tmp_path / "STICKERS",
+        cooldown_seconds=300.0,
+        probability=1.0,
+        min_stolen_age_seconds=1800.0,
+    )
+    meme_bytes = _png_bytes(220, 220, (30, 60, 90))
+    saved = picker.collect_meme(
+        meme_bytes,
+        mime="image/png",
+        sha256_hex=hashlib.sha256(meme_bytes).hexdigest(),
+        summary="熊猫头表情包，配文「笑死我了」沙雕搞笑",
+    )
+    assert saved is not None
+    # 刚偷入库的图绝不在同一轮立刻反手原封不动扔回给群友
+    assert (
+        picker.pick(
+            "这也太逗了笑死我了",
+            vibe=ChatVibe.PLAYFUL,
+            trigger_text="笑死我了",
+            rng_val=0.0,
+        )
+        is None
+    )
+    # 沉淀超过 30 分钟后允许正常反手斗图
+    picker._index[0]["last_seen_at"] = 1.0
+    picker._index[0]["added_at"] = 1.0
+    assert (
+        picker.pick(
+            "这也太逗了笑死我了",
+            vibe=ChatVibe.PLAYFUL,
+            trigger_text="笑死我了",
+            rng_val=0.0,
+        )
+        == saved
+    )

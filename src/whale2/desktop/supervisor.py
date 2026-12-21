@@ -170,6 +170,9 @@ class DesktopSupervisor:
         self._bootstrap_active = False
         self._cancel_bootstrap = threading.Event()
         self._shutdown_event = threading.Event()
+        self._llbot_sign_stuck_hits = 0
+        self._last_llbot_auto_restart_at = 0.0
+        self._llbot_recovering = False
         self._logs: deque[dict[str, Any]] = deque(maxlen=max(50, int(max_log_entries)))
         self._log_seq = 0
         _prune_old_logs(self.repo_root)
@@ -337,13 +340,21 @@ class DesktopSupervisor:
         pid = self.whale_pid
         shadow_mode = self.get_shadow_mode()
         needs_setup = not (self.settings.group_id.strip() and self.settings.llm_base_url.strip())
+        live_ctx = self.embedded_context
+        qq_online: bool | None = (
+            getattr(live_ctx.health, "qq_online", None) if live_ctx is not None else None
+        )
+        qq_offline_detected = bool(running and qq_online is False)
 
         with self._lock:
             phase = self._phase
             message = self._message
             steps = [dict(self._steps[k]) for k in ("magpie", "llbot", "whale")]
             if not self._bootstrap_active:
-                if running:
+                if qq_offline_detected:
+                    phase = "waiting_llbot_login"
+                    message = "无头 QQ 登录态已离线，请一键快捷登录、扫码或重启 QQ 内核"
+                elif running:
                     phase = "running"
                     message = "鲸鲸已就绪，正在后台守护群聊"
                 elif phase not in ("waiting_llbot_login", "error"):
@@ -365,7 +376,10 @@ class DesktopSupervisor:
                 steps[0]["detail"] = "未连接"
 
             steps[1]["label"] = "无头 QQ 内核" if (llbot_managed or headless_spec) else "LLBot 协议端"
-            if llbot_ok:
+            if qq_offline_detected:
+                steps[1]["state"] = "error"
+                steps[1]["detail"] = "QQ 已离线，需重新登录或重启内核"
+            elif llbot_ok:
                 steps[1]["state"] = "ready"
                 tag = "后台无头运行中" if llbot_managed else "已连接"
                 steps[1]["detail"] = f"{tag} ({self.llbot_host}:{self.llbot_port})"
@@ -394,7 +408,8 @@ class DesktopSupervisor:
             "whale_pid": pid,
             "bootstrapping": bool(self._bootstrap_active),
             "needs_setup": needs_setup,
-            "needs_llbot_login": (not llbot_ok and phase == "waiting_llbot_login"),
+            "qq_online": qq_online,
+            "needs_llbot_login": bool(qq_offline_detected or (not llbot_ok and phase == "waiting_llbot_login")),
             "llbot_webui_url": self.settings.llbot_webui_url,
             "llbot_webui_ok": llbot_webui_ok,
             "llbot_headless_managed": llbot_managed,
@@ -464,13 +479,51 @@ class DesktopSupervisor:
 
     def _pump_llbot_output(self, proc: Any) -> None:
         stdout = getattr(proc, "stdout", None)
+        last_sign_err = ""
+        sign_repeat_cnt = 0
+        skip_get_status_lines = 0
         if stdout is not None:
             try:
                 for raw_line in stdout:
                     clean = _clean_llbot_log_line(raw_line)
-                    if clean:
-                        line = clean if clean.lower().startswith("[llbot]") else f"[llbot] {clean}"
-                        self._record_log(line)
+                    if not clean:
+                        continue
+                    # 抑制周期探活 get_status 与 meta_event 心跳噪音，避免撑爆日志文件
+                    if "WebSocket 事件上报 meta_event" in clean:
+                        continue
+                    if "收到正向 Websocket 消息" in clean or "action: 'get_status'" in clean:
+                        skip_get_status_lines = 4
+                        continue
+                    if skip_get_status_lines > 0 and (
+                        clean in ("params: {},", "}") or clean.startswith("echo: 'whale2_call_")
+                    ):
+                        skip_get_status_lines -= 1
+                        continue
+                    skip_get_status_lines = 0
+
+                    # 识别并限频记录 LLBot 签名卡死错误；若本地授权有效则自动重启无头内核自愈
+                    is_sign_err = (
+                        "authorization renewal failed" in clean
+                        or "sign failed for wtlogin.trans_emp" in clean
+                        or "online authorization or account binding required" in clean
+                    )
+                    if is_sign_err:
+                        if clean == last_sign_err:
+                            sign_repeat_cnt += 1
+                        else:
+                            last_sign_err = clean
+                            sign_repeat_cnt = 1
+                        self._llbot_sign_stuck_hits += 1
+                        self._maybe_schedule_llbot_sign_recovery()
+                        if sign_repeat_cnt > 1 and sign_repeat_cnt % 20 != 0:
+                            continue
+                    elif "[收-群]" in clean or "login success" in clean.lower():
+                        self._llbot_sign_stuck_hits = 0
+                        last_sign_err = ""
+                        sign_repeat_cnt = 0
+
+                    line = clean if clean.lower().startswith("[llbot]") else f"[llbot] {clean}"
+                    self._record_log(line)
             except Exception:
                 pass
         exit_code = proc.wait()
@@ -478,6 +531,58 @@ class DesktopSupervisor:
         with self._lock:
             if self._managed_llbot_proc is proc:
                 self._managed_llbot_proc = None
+
+    def _maybe_schedule_llbot_sign_recovery(self) -> None:
+        """当托管的无头 LLBot 因瞬时断网陷入签名重试死循环时，自动重启一次内核自愈（30 分钟冷却）。"""
+        now = time.monotonic()
+        with self._lock:
+            if (
+                self._shutdown_event.is_set()
+                or self._llbot_recovering
+                or self._llbot_sign_stuck_hits < 6
+                or not self.is_managed_llbot_running()
+                or (self._last_llbot_auto_restart_at > 0 and (now - self._last_llbot_auto_restart_at) < 1800.0)
+            ):
+                return
+            self._llbot_recovering = True
+
+        def _worker() -> None:
+            try:
+                status, data = self._login_bridge()._request_json("GET", "/api/auth-token/status")
+                info = (data.get("data") or {}) if isinstance(data, dict) else {}
+                token_valid = (
+                    status == 200
+                    and bool(info.get("hasToken"))
+                    and str(info.get("validation") or "").lower() == "valid"
+                    and info.get("online") is False
+                )
+                if token_valid:
+                    self._last_llbot_auto_restart_at = time.monotonic()
+                    self._llbot_sign_stuck_hits = 0
+                    self.restart_managed_llbot(reason="检测到无头 QQ 内核签名卡死（本地授权有效），自动重启恢复")
+            except Exception as exc:
+                self._record_log(f"[launcher] 无头 QQ 签名状态自检异常（已跳过自动重启）: {exc!r}")
+            finally:
+                with self._lock:
+                    self._llbot_recovering = False
+
+        threading.Thread(target=_worker, name="whale2-llbot-recover", daemon=True).start()
+
+    def restart_managed_llbot(self, *, reason: str = "手动重启无头 QQ 内核") -> dict[str, Any]:
+        """重启由鲸鲸托管的无头 QQ 内核（不误杀用户外部手动运行的实例）。"""
+        self._reload_settings_paths()
+        exe = self._llbot_exe()
+        if exe is None or not exe.exists():
+            return {"ok": False, "message": "未配置有效的无头 QQ 内核路径（WHALE2_LLBOT_EXE_PATH）"}
+        self._record_log(f"[launcher] {reason}…")
+        self.stop_managed_llbot()
+        self._llbot_sign_stuck_hits = 0
+        time.sleep(0.8)
+        ok = self._spawn_llbot_headless_or_fallback(exe)
+        return {
+            "ok": bool(ok),
+            "message": "无头 QQ 内核已重启，等待自动恢复会话或扫码上线" if ok else "启动无头 QQ 内核失败",
+        }
 
     def _spawn_llbot_headless_or_fallback(self, exe: Path) -> bool:
         """优先以无头 Node 子进程方式后台静默启动 LLBot；非 V9 目录结构则回落默认方式。"""
@@ -847,10 +952,16 @@ class DesktopSupervisor:
         self._record_log("[launcher] 已刷新桌面与开始菜单快捷方式")
         return res
 
-    def open_memory_folder(self) -> dict[str, Any]:
-        target = self.settings.workspace_dir
+    def open_memory_folder(self, group_id: str | None = None) -> dict[str, Any]:
+        gid = (group_id or "").strip()
+        target = (
+            self.settings.for_group(gid).workspace_dir
+            if gid and gid in self.settings.all_group_ids
+            else self.settings.workspace_dir
+        )
         if not target.is_absolute():
             target = self.repo_root / target
+        target.mkdir(parents=True, exist_ok=True)
         self._open_folder(target)
         return {"ok": True, "path": str(target)}
 

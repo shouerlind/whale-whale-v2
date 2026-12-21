@@ -32,16 +32,18 @@ _PIL_FMT_EXT: dict[str, str] = {
     "WEBP": ".webp",
 }
 
-# 严格拒绝偷取隐私照、截图、二维码、报错/代码图与账单
+# 严格拒绝偷取隐私照、真人照/视频截图、聊天记录、新闻/公告、二维码、报错/代码图与账单
 _NON_MEME_SUMMARY_RE = re.compile(
-    r"截图|聊天记录|二维码|收款码|付款码|账单|发票|身份证|证件|自拍|实拍|风景|美食|外卖|"
-    r"代码|报错|终端|桌面|网页|成绩单|课表|订单|通知|海报|照片|合影|风景照"
+    r"截图|聊天记录|群聊|对话|二维码|收款码|付款码|账单|发票|身份证|证件|自拍|实拍|风景|美食|外卖|"
+    r"代码|报错|终端|桌面|网页|成绩单|课表|订单|通知|海报|照片|合影|风景照|"
+    r"镜头前|镜头|年轻女生|年轻男生|女生|男生|美女|帅哥|人脸|真人|字幕|视频|片段|"
+    r"事故报告|报告|新闻|文章|告示|公告|牌匾|招牌|热力图|界面|屏幕|电脑|手机|表格|数据|榜单|"
+    r"帖子|评论区|知乎|微博|朋友圈|小红书|抖音|推特|游戏画面"
 )
-# 正向表情包/梗图线索（GIF 动图默认放行基础门槛）
+# 正向表情包/梗图线索（仅放行明确表情包/二次元/卡通/配字梗图；GIF 动图仍需过黑名单与尺寸校验）
 _MEME_SUMMARY_RE = re.compile(
-    r"表情包|梗图|熊猫头|猫猫|小猫|猫|狗头|柴犬|动漫|卡通|漫画|贴纸|配文|字样|"
-    r"吐槽|嘲讽|无语|破防|绷不住|笑|哭|滑稽|摆烂|震惊|疑问|委屈|得意|鄙视|点赞|"
-    r"阴阳|吃瓜|摸鱼|崩溃|可爱|抱抱|安慰|加油|离谱|发癫|摊手|问号|哈哈"
+    r"表情包|梗图|熊猫头|狗头|柴犬|Q版|卡通|漫画|动漫|贴纸|萌妹|萌兽|小兽|小猫|猫猫|"
+    r"黄豆|像素风|沙雕|斗图|配文|配字|卖萌|表情|呆萌|滑稽|摆烂|破防|绷不住|阴暗|鬼畜|表情图"
 )
 _QUOTED_CAPTION_RE = re.compile(r"[「『“\"]([^」』”\"]{2,14})[」』”\"]")
 
@@ -153,14 +155,22 @@ class StickerPicker:
         *,
         probability: float = 1.0,
         max_stolen: int = 80,
+        min_stolen_age_seconds: float | None = None,
     ) -> None:
         self.stickers_dir = Path(stickers_dir)
         self.cooldown_seconds = max(0.0, float(cooldown_seconds))
         self.probability = max(0.0, min(1.0, float(probability)))
         self.max_stolen = max(10, int(max_stolen))
+        # 偷图冷却防「现偷现发」：生产模式默认沉淀 30 分钟后才允许反手发出，单测 cooldown=0 时默认 0
+        self.min_stolen_age_seconds = (
+            max(0.0, float(min_stolen_age_seconds))
+            if min_stolen_age_seconds is not None
+            else (0.0 if self.cooldown_seconds <= 0.0 else 1800.0)
+        )
         self._index: list[dict[str, Any]] = []
         self._last_sent_at: float | None = None
         self._last_picked_path: Path | None = None
+        self.last_collected_is_new: bool = False
         self._load_index()
 
     def _load_index(self) -> None:
@@ -212,6 +222,7 @@ class StickerPicker:
                     "sha256": str(item.get("sha256") or "").strip(),
                     "seen_count": max(1, int(item.get("seen_count") or 1)),
                     "added_at": float(item.get("added_at") or 0.0),
+                    "last_seen_at": float(item.get("last_seen_at") or item.get("added_at") or 0.0),
                 }
             )
 
@@ -274,6 +285,7 @@ class StickerPicker:
         - 通过安全尺寸与非隐私摘要校验后，按内容哈希归档到 workspace/STICKERS/stolen/；
         - 群友重复发同一张神图时只递增 seen_count，不重复落盘。
         """
+        self.last_collected_is_new = False
         ext = _validate_meme_image(raw_bytes, mime, summary)
         if ext is None:
             return None
@@ -282,14 +294,15 @@ class StickerPicker:
             return None
 
         short_hash = (sha256_hex or "")[:16].lower()
+        now_ts = time.time()
         for item in self._index:
             if short_hash and item.get("sha256") == short_hash:
                 item["seen_count"] = int(item.get("seen_count") or 1) + 1
-                item["added_at"] = time.time()
+                item["last_seen_at"] = now_ts
                 self._save_index()
                 return item["path"]
 
-        rel_name = f"stolen/meme_{short_hash or int(time.time() * 1000)}{ext}"
+        rel_name = f"stolen/meme_{short_hash or int(now_ts * 1000)}{ext}"
         target = self.stickers_dir / rel_name
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(raw_bytes)
@@ -305,11 +318,13 @@ class StickerPicker:
                 "source": "stolen",
                 "sha256": short_hash,
                 "seen_count": 1,
-                "added_at": time.time(),
+                "added_at": now_ts,
+                "last_seen_at": now_ts,
             }
         )
         self._prune_stolen()
         self._save_index()
+        self.last_collected_is_new = True
         return target
 
     def __len__(self) -> int:
@@ -349,7 +364,13 @@ class StickerPicker:
 
         best_score = 0.0
         best_paths: list[Path] = []
+        wall_now = time.time()
         for item in self._index:
+            # 严防「现偷现发」：群友刚发过或刚偷入库的图，必须沉淀满 min_stolen_age_seconds 才允许发出
+            if item.get("source") == "stolen" and self.min_stolen_age_seconds > 0.0:
+                last_seen = float(item.get("last_seen_at") or item.get("added_at") or 0.0)
+                if last_seen > 0.0 and (wall_now - last_seen) < self.min_stolen_age_seconds:
+                    continue
             # 走心频道严格禁发嘲讽/抽象表情包
             if active_vibe == ChatVibe.WARM and not self._is_warm_safe(item):
                 continue

@@ -110,6 +110,7 @@ def _build_single_group_runtime(
     sleep_llm = llm.with_timeout(
         max(group_settings.llm_timeout_seconds, group_settings.sleep_timeout_seconds)
     )
+    sleep_llm.max_retries = max(2, int(getattr(sleep_llm, "max_retries", 1)))
     sleeper = SleepConsolidator(
         sleep_llm,
         workspace,
@@ -423,9 +424,15 @@ class MultiGroupRuntime:
                     private_q.task_done()
 
         self._bg_tasks = [asyncio.create_task(_consume_private())]
+        primary_rt = self.primary
+        primary_rt.scheduler.peer_health_monitors = [
+            rt.ctx.health for gid, rt in self.runtimes.items() if gid != self.primary_group_id
+        ]
         for gid, rt in self.runtimes.items():
             self._bg_tasks.append(asyncio.create_task(_consume(gid, rt, queues[gid])))
-            self._bg_tasks.extend(rt.scheduler.spawn_tasks())
+            self._bg_tasks.extend(
+                rt.scheduler.spawn_tasks(enable_health_probe=(gid == self.primary_group_id))
+            )
 
         if self.web_console is not None:
             self.web_console.start_safe()
@@ -499,7 +506,7 @@ def build_multigroup_runtime(
     stores: list[L0Store] = []
     for idx, gid in enumerate(group_ids):
         is_primary = idx == 0
-        g_settings = settings if is_primary else settings.for_group(gid)
+        g_settings = settings.for_group(gid)
         rt, l0 = _build_single_group_runtime(
             g_settings,
             channel=channel,

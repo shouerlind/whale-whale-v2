@@ -91,6 +91,8 @@ class BackgroundScheduler:
         self.owner_router = owner_router
         self.sleeper = sleeper
         self.checkin = checkin
+        self.peer_health_monitors: list[Any] = []
+        self._offline_cold_logged: bool = False
 
     def run_storage_cleanup(self) -> None:
         """每日维护：清理过期决策日志归档与过期 TTS 音频缓存。"""
@@ -353,8 +355,11 @@ class BackgroundScheduler:
         if not self.ctx.settings.proactive_enabled or self.ctx.muted:
             return False
         if self.ctx.health.qq_online is False:
-            print("[proactive] QQ 登录态已离线，跳过本轮冷场破冰", flush=True)
+            if not self._offline_cold_logged:
+                self._offline_cold_logged = True
+                print("[proactive] QQ 登录态已离线，暂缓冷场破冰（恢复上线后自动继续）", flush=True)
             return False
+        self._offline_cold_logged = False
         async with self.ctx.flush_lock:
             if self.ctx.muted:
                 return False
@@ -446,11 +451,17 @@ class BackgroundScheduler:
                 print("[health] QQ 登录态已恢复在线（online=true）", flush=True)
             self.ctx.health.record_onebot_connected()
             self.ctx.health.record_qq_online_status(online=True)
+            for peer_h in self.peer_health_monitors:
+                peer_h.record_onebot_connected()
+                peer_h.record_qq_online_status(online=True)
             return True
         if online is False:
             was_offline = self.ctx.health.qq_online is False
             self.ctx.health.record_onebot_connected()
             alert = self.ctx.health.record_qq_online_status(online=False, detail=detail)
+            for peer_h in self.peer_health_monitors:
+                peer_h.record_onebot_connected()
+                peer_h.record_qq_online_status(online=False, detail=detail)
             if not was_offline:
                 print(
                     f"[health] ⚠️ LLBot 端口在线但 QQ 已掉线（{detail or 'online=false'}），请检查 LLBot 登录态！",
@@ -460,6 +471,8 @@ class BackgroundScheduler:
                 print(f"[alert] {alert}", flush=True)
             return False
         self.ctx.health.record_onebot_disconnected(detail or "OneBot get_status 无响应")
+        for peer_h in self.peer_health_monitors:
+            peer_h.record_onebot_disconnected(detail or "OneBot get_status 无响应")
         return None
 
     async def health_probe_loop(self) -> None:
@@ -482,11 +495,13 @@ class BackgroundScheduler:
             except asyncio.CancelledError:
                 return
 
-    def spawn_tasks(self) -> list[asyncio.Task[Any]]:
+    def spawn_tasks(self, *, enable_health_probe: bool = True) -> list[asyncio.Task[Any]]:
         """统一拉起所有后台周期协程，保持 runner.py 精简。"""
-        return [
+        tasks: list[asyncio.Task[Any]] = [
             asyncio.create_task(self.sleep_loop()),
             asyncio.create_task(self.proactive_cold_loop()),
             asyncio.create_task(self.checkin_loop()),
-            asyncio.create_task(self.health_probe_loop()),
         ]
+        if enable_health_probe:
+            tasks.append(asyncio.create_task(self.health_probe_loop()))
+        return tasks
