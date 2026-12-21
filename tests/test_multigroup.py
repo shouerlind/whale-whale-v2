@@ -685,3 +685,54 @@ def test_extract_json_recovers_garbled_header_and_proportional_day_budget() -> N
     fuse.record_sent(day_ts + 50, is_proactive=True)
     assert fuse.check_reason(day_ts + 60) == "period_limit"
     assert fuse.check_reason(evening_ts) is None
+
+
+def test_bots_strictly_isolated_per_group_and_managed_group_add_remove(tmp_path: Path) -> None:
+    from whale2.desktop.supervisor import DesktopSupervisor
+    from whale2.runtime.group_profile import read_group_profile_payload, save_group_profile
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "WHALE2_GROUP_ID=100001\nWHALE2_BOT_NICKNAMES=甲群机\nWHALE2_BOT_USER_IDS=700001\n",
+        encoding="utf-8",
+    )
+    s = Settings(
+        _env_file=env_file,
+        workspace_dir=tmp_path / "workspace",
+        l0_db_path=tmp_path / "data" / "v2_l0.db",
+        shadow_log_path=tmp_path / "data" / "shadow_log.jsonl",
+        snapshots_dir=tmp_path / "data" / "snapshots",
+    )
+    # 1. 新建群 100002 绝不继承 100001 的机器人名单（防跨群过度保护）
+    s2 = s.for_group("100002")
+    assert s2.peer_bot_names == set()
+    assert s2.peer_bot_ids == set()
+    assert s2.silent_peer_bot_names == set()
+    assert s2.silent_peer_bot_ids == set()
+
+    # 2. 结构化 bots 列表写入 100002 后仅影响 100002，100001 完全不受影响
+    save_group_profile(
+        s2.workspace_dir,
+        {"bots": [{"name": "乙群签筒", "user_id": "800001", "kind": "silent"}]},
+        merge=True,
+    )
+    s2_reloaded = s.for_group("100002")
+    assert "乙群签筒" in s2_reloaded.silent_peer_bot_names
+    assert "800001" in s2_reloaded.silent_peer_bot_ids
+    assert "甲群机" not in s2_reloaded.peer_bot_names
+    p2 = read_group_profile_payload(s, s2.workspace_dir, group_id="100002")
+    assert p2["bots"] == [{"name": "乙群签筒", "user_id": "800001", "kind": "silent"}]
+
+    # 3. 通过 DesktopSupervisor 一键增删托管群并自动保存群备注
+    sup = DesktopSupervisor(tmp_path, s, probe_fn=lambda _h, _p: False)
+    add_res = sup.add_managed_group("100003", alias="新小群")
+    assert add_res["ok"] is True
+    assert add_res["added"] is True
+    assert "100003" in sup.settings.all_group_ids
+    p3 = read_group_profile_payload(sup.settings, sup.settings.for_group("100003").workspace_dir, group_id="100003")
+    assert p3["effective"]["alias"] == "新小群"
+    assert p3["bots"] == []
+
+    rem_res = sup.remove_managed_group("100003")
+    assert rem_res["removed"] is True
+    assert "100003" not in sup.settings.all_group_ids

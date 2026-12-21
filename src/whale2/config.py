@@ -134,6 +134,7 @@ class Settings(BaseSettings):
             return apply_group_profile_to_settings(self, overrides) if overrides else self
         data_group_dir = self.l0_db_path.parent / "groups" / gid
         sub_ws = self.workspace_dir / "GROUPS" / gid
+        # 重要：同群其他机器人天然按群归属，绝不把别的群的机器人名单继承给当前群（防过度保护）
         base = self.model_copy(
             update={
                 "group_id": gid,
@@ -142,6 +143,10 @@ class Settings(BaseSettings):
                 "l0_db_path": data_group_dir / "v2_l0.db",
                 "shadow_log_path": data_group_dir / "shadow_log.jsonl",
                 "snapshots_dir": data_group_dir / "snapshots",
+                "bot_nicknames": "",
+                "bot_user_ids": "",
+                "silent_bot_nicknames": "",
+                "silent_bot_user_ids": "",
                 "web_console_enabled": False,
                 "breeze_checkin_enabled": False,
             }

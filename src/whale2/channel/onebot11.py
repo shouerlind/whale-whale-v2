@@ -470,6 +470,68 @@ class OneBot11Client:
             return False, f"OneBot 状态异常(retcode={retcode}): {wording}"
         return True, None
 
+    async def get_group_list(self, *, timeout: float = 5.0) -> list[dict[str, Any]]:
+        """拉取机器人当前已加入的 QQ 群列表（供管理台点选添加群聊，无需手抄群号）。"""
+        if self._ws is None:
+            return []
+        resp = await self.call_action("get_group_list", {}, timeout=timeout)
+        if not isinstance(resp, dict):
+            return []
+        raw = resp.get("data")
+        if not isinstance(raw, list):
+            return []
+        groups: list[dict[str, Any]] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            gid = str(item.get("group_id") or "").strip()
+            if not gid:
+                continue
+            groups.append(
+                {
+                    "group_id": gid,
+                    "group_name": str(item.get("group_name") or "").strip(),
+                    "member_count": int(item.get("member_count") or 0),
+                }
+            )
+        return groups
+
+    async def get_group_member_list(
+        self,
+        group_id: str,
+        *,
+        timeout: float = 6.0,
+    ) -> list[dict[str, str]]:
+        """拉取指定群成员列表（供管理台一键挑选同群其他机器人，避免手抄 QQ 号与昵称）。"""
+        if self._ws is None or not str(group_id or "").strip():
+            return []
+        gid = str(group_id).strip()
+        params = {"group_id": int(gid) if gid.isdigit() else gid}
+        resp = await self.call_action("get_group_member_list", params, timeout=timeout)
+        if not isinstance(resp, dict):
+            return []
+        raw = resp.get("data")
+        if not isinstance(raw, list):
+            return []
+        members: list[dict[str, str]] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            uid = str(item.get("user_id") or "").strip()
+            if not uid or uid == self.self_id:
+                continue
+            card = str(item.get("card") or "").strip()
+            nick = str(item.get("nickname") or "").strip()
+            members.append(
+                {
+                    "user_id": uid,
+                    "name": card or nick or uid,
+                    "nickname": nick,
+                    "card": card,
+                }
+            )
+        return members
+
     async def send_group_message(
         self,
         group_id: str,

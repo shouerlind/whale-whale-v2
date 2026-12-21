@@ -697,6 +697,90 @@ class DesktopSupervisor:
             self._record_log("[launcher] 已退出当前 QQ 登录，可重新扫码切换账号")
         return res
 
+    def get_qq_groups(self) -> dict[str, Any]:
+        """从运行中的 OneBot 连接拉取机器人已加入的全部 QQ 群（供一键勾选添加）。"""
+        worker = self._embedded
+        if worker is None or not worker.is_alive():
+            return {"ok": True, "available": False, "items": [], "message": "鲸鲸未启动或 QQ 未上线，可手动输入群号添加"}
+        raw = worker.call_channel_sync("get_group_list", timeout=5.0)
+        if not isinstance(raw, list):
+            return {"ok": True, "available": False, "items": [], "message": "暂未获取到 QQ 群列表（请确认 QQ 在线），可手动输入群号添加"}
+        managed = set(self.settings.all_group_ids)
+        items = [
+            {**g, "managed": g.get("group_id") in managed}
+            for g in raw
+            if isinstance(g, dict) and g.get("group_id")
+        ]
+        return {"ok": True, "available": True, "items": items}
+
+    def get_group_members(self, group_id: str) -> dict[str, Any]:
+        """从运行中的 OneBot 连接拉取指定群成员（供一键勾选同群其他机器人）。"""
+        gid = (group_id or "").strip()
+        worker = self._embedded
+        if not gid or worker is None or not worker.is_alive():
+            return {"ok": True, "available": False, "items": []}
+        raw = worker.call_channel_sync("get_group_member_list", gid, timeout=6.0)
+        if not isinstance(raw, list):
+            return {"ok": True, "available": False, "items": []}
+        return {"ok": True, "available": True, "items": raw}
+
+    def add_managed_group(
+        self,
+        group_id: str,
+        *,
+        alias: str = "",
+        restart_if_running: bool = False,
+    ) -> dict[str, Any]:
+        """一键新增托管群（写入 .env 并可选写入初始群备注名）。"""
+        from whale2.runtime.group_profile import save_group_profile
+
+        gid = (group_id or "").strip()
+        if not gid or not gid.isdigit():
+            raise ValueError("请输入有效的纯数字 QQ 群号")
+        cur = list(self.settings.all_group_ids)
+        added = gid not in cur
+        if added:
+            cur.append(gid)
+            res = self.update_settings({"group_ids": ",".join(cur), "restart_if_running": restart_if_running})
+        else:
+            res = {"ok": True, "changed": [], "restarted": False}
+        clean_alias = (alias or "").strip()
+        if clean_alias:
+            sub_ws = self.settings.for_group(gid).workspace_dir
+            if not sub_ws.is_absolute():
+                sub_ws = self.repo_root / sub_ws
+            save_group_profile(sub_ws, {"alias": clean_alias}, merge=True)
+        return {
+            "ok": True,
+            "added": added,
+            "group_id": gid,
+            "groups": self.settings.all_group_ids,
+            "restarted": bool(res.get("restarted", False)),
+        }
+
+    def remove_managed_group(
+        self,
+        group_id: str,
+        *,
+        restart_if_running: bool = False,
+    ) -> dict[str, Any]:
+        """一键移除托管群（仅从托管列表移除，保留磁盘上的历史记忆文件防误删）。"""
+        gid = (group_id or "").strip()
+        cur = list(self.settings.all_group_ids)
+        if gid not in cur:
+            return {"ok": True, "removed": False, "groups": cur, "restarted": False}
+        if len(cur) <= 1:
+            raise ValueError("至少需要保留 1 个托管群，不能全部清空")
+        remaining = [g for g in cur if g != gid]
+        res = self.update_settings({"group_ids": ",".join(remaining), "restart_if_running": restart_if_running})
+        return {
+            "ok": True,
+            "removed": True,
+            "group_id": gid,
+            "groups": self.settings.all_group_ids,
+            "restarted": bool(res.get("restarted", False)),
+        }
+
     def ensure_llbot(self) -> bool:
         self._reload_settings_paths()
         if self._probe(self.llbot_host, self.llbot_port):

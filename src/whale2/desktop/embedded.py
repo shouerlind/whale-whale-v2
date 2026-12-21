@@ -22,6 +22,7 @@ class EmbeddedRuntime(threading.Thread):
         self.settings = settings.model_copy(update={"web_console_enabled": False})
         self.context: GroupContext | None = None
         self.contexts: dict[str, GroupContext] = {}
+        self._channel: object | None = None
         self.error = ""
         self._task: asyncio.Task | None = None
         self._stopping = threading.Event()
@@ -39,6 +40,7 @@ class EmbeddedRuntime(threading.Thread):
             self.error = f"运行时已停止（{type(exc).__name__}）"
         finally:
             self._task = None
+            self._channel = None
             self.context = None
             self.contexts = {}
 
@@ -48,6 +50,7 @@ class EmbeddedRuntime(threading.Thread):
             await run_configured(self.settings, self._ready)
 
     def _ready(self, runtime: object) -> None:
+        self._channel = getattr(runtime, "channel", None)
         ctx = getattr(runtime, "ctx", None)
         self.context = ctx
         ctxs = getattr(runtime, "contexts", None)
@@ -55,6 +58,22 @@ class EmbeddedRuntime(threading.Thread):
             self.contexts = dict(ctxs)
         elif ctx is not None:
             self.contexts = {ctx.group_id: ctx}
+
+    def call_channel_sync(self, method_name: str, *args: object, timeout: float = 5.0) -> object:
+        """线程安全地在嵌入式事件循环上调用通道异步方法（如拉取群列表/群成员）。"""
+        task = self._task
+        channel = self._channel
+        if task is None or task.done() or channel is None:
+            return None
+        fn = getattr(channel, method_name, None)
+        if not callable(fn):
+            return None
+        try:
+            loop = task.get_loop()
+            fut = asyncio.run_coroutine_threadsafe(fn(*args), loop)
+            return fut.result(timeout=timeout)
+        except Exception:
+            return None
 
     def stop(self) -> None:
         self._stopping.set()

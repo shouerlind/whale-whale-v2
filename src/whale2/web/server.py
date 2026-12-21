@@ -717,7 +717,7 @@ class LocalWebConsole:
             if self._app_controller is not None and hasattr(self._app_controller, "settings")
             else self._ctx.settings
         )
-        data = read_group_profile_payload(global_settings, ws_dir)
+        data = read_group_profile_payload(global_settings, ws_dir, group_id=target_ctx.group_id)
         data["group_id"] = target_ctx.group_id
         data["muted"] = bool(target_ctx.muted)
         return data
@@ -938,6 +938,14 @@ class LocalWebConsole:
                         self._send_json(HTTPStatus.OK, ctrl.get_settings_payload())
                         return
 
+                    if path == "/api/app/qq-groups":
+                        ctrl = console._app_controller
+                        if ctrl is None or not hasattr(ctrl, "get_qq_groups"):
+                            self._send_json(HTTPStatus.OK, {"ok": True, "available": False, "items": []})
+                            return
+                        self._send_json(HTTPStatus.OK, ctrl.get_qq_groups())
+                        return
+
                     if path == "/api/app/qq-login":
                         ctrl = console._app_controller
                         if ctrl is None:
@@ -974,6 +982,15 @@ class LocalWebConsole:
                             HTTPStatus.OK,
                             {"items": console._groups_meta_list(console._all_contexts())},
                         )
+                        return
+
+                    if path == "/api/group/members":
+                        ctrl = console._app_controller
+                        gid = group_q or console._ctx_for(None).group_id
+                        if ctrl is None or not hasattr(ctrl, "get_group_members"):
+                            self._send_json(HTTPStatus.OK, {"ok": True, "available": False, "items": []})
+                            return
+                        self._send_json(HTTPStatus.OK, ctrl.get_group_members(gid))
                         return
 
                     if path == "/api/group/profile":
@@ -1027,6 +1044,15 @@ class LocalWebConsole:
                         self._send_json(HTTPStatus.OK, {"count": len(files), "items": files})
                         return
 
+                    if path == "/api/group/members":
+                        ctrl = console._app_controller
+                        gid = group_q or console._ctx_for(None).group_id
+                        if ctrl is None or not hasattr(ctrl, "get_group_members"):
+                            self._send_json(HTTPStatus.OK, {"ok": True, "available": False, "items": []})
+                            return
+                        self._send_json(HTTPStatus.OK, ctrl.get_group_members(gid))
+                        return
+
                     if path == "/api/group/profile":
                         body = self._read_json_body()
                         self._send_json(HTTPStatus.OK, console._save_group_profile_payload(body, group_q))
@@ -1066,6 +1092,15 @@ class LocalWebConsole:
                 qs = parse_qs(parsed.query)
                 group_q = (qs.get("group") or [""])[0].strip() or None
                 try:
+                    if path == "/api/group/members":
+                        ctrl = console._app_controller
+                        gid = group_q or console._ctx_for(None).group_id
+                        if ctrl is None or not hasattr(ctrl, "get_group_members"):
+                            self._send_json(HTTPStatus.OK, {"ok": True, "available": False, "items": []})
+                            return
+                        self._send_json(HTTPStatus.OK, ctrl.get_group_members(gid))
+                        return
+
                     if path == "/api/group/profile":
                         body = self._read_json_body()
                         self._send_json(HTTPStatus.OK, console._save_group_profile_payload(body, group_q))
@@ -1219,6 +1254,27 @@ class LocalWebConsole:
                             return
                         if path == "/api/app/logs/clear":
                             self._send_json(HTTPStatus.OK, ctrl.clear_logs())
+                            return
+                        if path == "/api/app/groups/add":
+                            body = self._read_json_body()
+                            self._send_json(
+                                HTTPStatus.OK,
+                                ctrl.add_managed_group(
+                                    str(body.get("group_id") or ""),
+                                    alias=str(body.get("alias") or ""),
+                                    restart_if_running=bool(body.get("restart_if_running", False)),
+                                ),
+                            )
+                            return
+                        if path == "/api/app/groups/remove":
+                            body = self._read_json_body()
+                            self._send_json(
+                                HTTPStatus.OK,
+                                ctrl.remove_managed_group(
+                                    str(body.get("group_id") or ""),
+                                    restart_if_running=bool(body.get("restart_if_running", False)),
+                                ),
+                            )
                             return
                         if path == "/api/app/open-folder":
                             body = self._read_json_body()

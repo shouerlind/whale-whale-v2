@@ -638,6 +638,88 @@
       padding: 4px 2px 0;
     }
 
+    /* ---- 可视化群聊与本群机器人管理卡片 ---- */
+    .chip-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 10px;
+    }
+    .entity-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 11px;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: var(--surface-subtle);
+      font-size: 12.5px;
+      color: var(--ink);
+    }
+    .entity-chip.active {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+    .entity-chip .sub {
+      font-size: 11px;
+      color: var(--muted);
+      font-family: Consolas, monospace;
+    }
+    .chip-action {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      cursor: pointer;
+      padding: 2px 5px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 700;
+    }
+    .chip-action:hover { background: var(--accent-soft); color: var(--accent-2); }
+    .chip-action.del:hover { background: var(--bad-bg); color: var(--bad-fg); }
+    .inline-add-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 10px;
+      align-items: center;
+    }
+    .picker-panel {
+      display: none;
+      margin-top: 10px;
+      padding: 12px;
+      border-radius: 14px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface-solid);
+    }
+    .picker-panel.open { display: block; }
+    .picker-list {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+      gap: 7px;
+      max-height: 220px;
+      overflow-y: auto;
+      margin-top: 8px;
+    }
+    .picker-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 7px 10px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--surface-subtle);
+      font-size: 12px;
+    }
+    .picker-item .p-name { font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .picker-item .p-sub { font-size: 11px; color: var(--muted); font-family: Consolas, monospace; }
+    .sub-card-block {
+      margin-top: 14px;
+      padding-top: 14px;
+      border-top: 1px dashed var(--border-strong);
+    }
+
     /* ---- 鲸鲸大立绘看板 + 核心指标 Hero 区 ---- */
     .hero-showcase {
       display: grid;
@@ -1657,13 +1739,35 @@
           <input type="file" id="assetFileInput" accept="image/png,image/jpeg,image/webp,image/x-icon,.ico" style="display:none;" />
         </div>
 
+        <!-- 托管 QQ 群管理（可视化增删 + 在线拉取已加群一键勾选，告别手写逗号） -->
+        <div class="card" id="managedGroupsCard">
+          <div class="card-title">
+            <span>💬 已托管 QQ 群聊（所有群平等同时在线 · 记忆、配额与同群机器人完全独立）</span>
+            <button class="btn" id="openQqGroupPickerBtn" type="button">🔍 从已加 QQ 群中选取</button>
+          </div>
+          <div class="chip-list" id="managedGroupChips"><span class="metric-sub">加载中…</span></div>
+          <div class="inline-add-bar">
+            <input class="input" id="addGroupIdInput" type="text" placeholder="手动输入 QQ 群号（纯数字）" style="width:200px;" />
+            <input class="input" id="addGroupAliasInput" type="text" placeholder="可选备注名（如：熟人小群）" style="width:200px;" />
+            <button class="btn primary" id="addGroupBtn" type="button">➕ 添加托管群</button>
+            <span class="metric-sub" id="managedGroupsRestartHint" style="display:none;color:var(--warn-fg);">已修改群列表，点右侧「↻ 重启鲸鲸」或下方「保存并重启」后新群立即接管</span>
+          </div>
+          <div class="picker-panel" id="qqGroupPickerPanel">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+              <input class="input" id="qqGroupPickerSearch" type="text" placeholder="搜索群名或群号…" style="flex:1;min-width:180px;" />
+              <button class="btn" id="closeQqGroupPickerBtn" type="button">收起</button>
+            </div>
+            <div class="picker-list" id="qqGroupPickerList"><div class="metric-sub">正在读取已加入的 QQ 群…</div></div>
+          </div>
+        </div>
+
         <!-- 分群独立配置（按群隔离，立即生效，未来 2~N 群平滑扩展） -->
         <div class="card" id="groupProfileCard">
           <div class="card-title">
             <span>🏘️ 分群独立配置（立即生效 · 留空/选「跟随全局」即自动继承下方全局默认）</span>
             <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
               <select class="input" id="gpGroupSelector" style="width:auto;min-width:160px;padding:4px 10px;font-size:12px;"></select>
-              <button class="btn" id="gpResetBtn" type="button">↺ 全部跟随全局</button>
+              <button class="btn" id="gpResetBtn" type="button">↺ 节律恢复跟随全局</button>
               <button class="btn primary" id="gpSaveBtn" type="button">💾 保存本群配置</button>
             </div>
           </div>
@@ -1732,24 +1836,34 @@
                 <option value="false">关闭</option>
               </select>
             </div>
-            <div class="field">
-              <label for="gp_bot_nicknames">本群其他聊天机器人昵称（逗号分隔）</label>
-              <input class="input" id="gp_bot_nicknames" type="text" placeholder="留空跟随全局；填 - 表示覆盖为空" />
+          </div>
+
+          <!-- 本群专属机器人管理（严格仅对本群生效，绝不跨群共享造成过度保护） -->
+          <div class="sub-card-block">
+            <div class="card-title">
+              <span>🤖 本群其他机器人（仅对本群生效，绝不跨群共享）</span>
+              <button class="btn" id="openMemberPickerBtn" type="button">🔍 从本群成员中挑选</button>
             </div>
-            <div class="field">
-              <label for="gp_bot_user_ids">本群其他聊天机器人 QQ（逗号分隔）</label>
-              <input class="input" id="gp_bot_user_ids" type="text" placeholder="留空跟随全局" />
+            <div class="chip-list" id="gpBotList"><span class="metric-sub">本群暂无其他机器人</span></div>
+            <div class="inline-add-bar">
+              <input class="input" id="gpBotNameInput" type="text" placeholder="机器人昵称（选填）" style="width:155px;" />
+              <input class="input" id="gpBotUidInput" type="text" placeholder="机器人 QQ 号（推荐填）" style="width:175px;" />
+              <select class="input" id="gpBotKindSelect" style="width:auto;">
+                <option value="silent">工具/播报类（仅过滤不入记忆）</option>
+                <option value="chat">聊天类 Bot（过滤 + 避让防互刷）</option>
+              </select>
+              <button class="btn primary" id="gpAddBotBtn" type="button">➕ 添加到本群</button>
             </div>
-            <div class="field">
-              <label for="gp_silent_bot_nicknames">本群播报/工具机器人昵称（逗号分隔）</label>
-              <input class="input" id="gp_silent_bot_nicknames" type="text" placeholder="留空跟随全局" />
-            </div>
-            <div class="field">
-              <label for="gp_silent_bot_user_ids">本群播报/工具机器人 QQ（逗号分隔）</label>
-              <input class="input" id="gp_silent_bot_user_ids" type="text" placeholder="留空跟随全局" />
+            <div class="picker-panel" id="memberPickerPanel">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                <input class="input" id="memberPickerSearch" type="text" placeholder="搜索本群成员昵称或 QQ 号…" style="flex:1;min-width:180px;" />
+                <button class="btn" id="closeMemberPickerBtn" type="button">收起</button>
+              </div>
+              <div class="picker-list" id="memberPickerList"><div class="metric-sub">正在读取本群成员…</div></div>
             </div>
           </div>
-          <div class="metric-sub" id="gpStatusHint" style="margin-top:8px;">配置保存在该群独立目录的 <code>group_profile.json</code> 中，绝不互相干扰。</div>
+
+          <div class="metric-sub" id="gpStatusHint" style="margin-top:10px;">配置保存在该群独立目录的 <code>group_profile.json</code> 中，绝不互相干扰。</div>
         </div>
 
         <div class="section-divider">
@@ -1792,12 +1906,8 @@
           </div>
 
           <div class="card">
-            <div class="card-title"><span>💬 QQ 群与身份配置</span><span>私聊发「？」弹遥控菜单</span></div>
+            <div class="card-title"><span>💬 QQ 账号与主人身份</span><span>私聊发「？」弹全群遥控菜单</span></div>
             <div class="field-grid">
-              <div class="field full">
-                <label for="cfg_group_ids">托管 QQ 群号（可填多个，逗号分隔，所有群平等在线且记忆隔离）</label>
-                <input class="input" id="cfg_group_ids" type="text" placeholder="例如：100000001, 100000002（多群同时陪聊，互不串台）" />
-              </div>
               <div class="field">
                 <label for="cfg_self_id">登录 QQ 号</label>
                 <input class="input" id="cfg_self_id" type="text" placeholder="例如：10001" />
@@ -1807,26 +1917,11 @@
                 <input class="input" id="cfg_self_name" type="text" placeholder="鲸鲸" />
               </div>
               <div class="field full">
-                <label for="cfg_owner_ids">主人 QQ（逗号分隔）</label>
+                <label for="cfg_owner_ids">主人 QQ（逗号分隔，仅白名单可私聊遥控）</label>
                 <input class="input" id="cfg_owner_ids" type="text" placeholder="例如：10002" />
               </div>
-              <div class="field">
-                <label for="cfg_bot_nicknames">同群其他机器人昵称</label>
-                <input class="input" id="cfg_bot_nicknames" type="text" placeholder="逗号分隔，防互刷" />
-              </div>
-              <div class="field">
-                <label for="cfg_bot_user_ids">同群其他机器人 QQ</label>
-                <input class="input" id="cfg_bot_user_ids" type="text" placeholder="逗号分隔" />
-              </div>
-              <div class="field">
-                <label for="cfg_silent_bot_nicknames">播报类工具机器人昵称</label>
-                <input class="input" id="cfg_silent_bot_nicknames" type="text" placeholder="过滤记忆但不触发礼让" />
-              </div>
-              <div class="field">
-                <label for="cfg_silent_bot_user_ids">播报类工具机器人 QQ</label>
-                <input class="input" id="cfg_silent_bot_user_ids" type="text" placeholder="逗号分隔" />
-              </div>
             </div>
+            <div class="metric-sub" style="margin-top:10px;">💡 托管群聊列表与「同群其他机器人」已全部升级为上方的独立可视化管理，按群隔离绝不互相干扰。</div>
           </div>
 
           <div class="card">
@@ -2081,6 +2176,7 @@
       }
       if (gpSel && selectedGroup) gpSel.value = selectedGroup;
       renderFleetStrip();
+      renderManagedGroupChips();
     }
 
     function renderFleetStrip() {
@@ -3068,8 +3164,7 @@
     // ---- Tab 6: 基础设置与外观上传 ----
     const SETTING_TEXT_IDS = [
       "llm_base_url", "fast_model", "sleep_model", "vision_model",
-      "group_ids", "self_id", "self_name", "owner_ids",
-      "bot_nicknames", "bot_user_ids", "silent_bot_nicknames", "silent_bot_user_ids",
+      "self_id", "self_name", "owner_ids",
       "onebot_ws_url", "llbot_exe_path", "llbot_webui_url", "magpie_exe_path",
       "min_gap_seconds", "max_replies_per_hour", "proactive_silence_minutes",
       "proactive_max_per_day", "breeze_voice_id",
@@ -3106,23 +3201,251 @@
 
     const GP_NUM_IDS = ["min_gap_seconds", "max_replies_per_hour", "max_replies_per_day", "proactive_silence_minutes", "proactive_max_per_day"];
     const GP_BOOL_IDS = ["shadow_mode", "proactive_enabled", "vision_enabled", "web_lookup_enabled", "voice_enabled"];
-    const GP_TEXT_IDS = ["alias", "bot_nicknames", "bot_user_ids", "silent_bot_nicknames", "silent_bot_user_ids"];
+    let currentGroupBots = [];
+    let qqGroupsCache = [];
+    let groupMembersCache = [];
+
+    function renderManagedGroupChips() {
+      const box = $("managedGroupChips");
+      if (!box) return;
+      const list = availableGroups.length ? availableGroups : (groupsMeta.map(x => x.group_id));
+      if (!list.length) {
+        box.innerHTML = '<span class="metric-sub">尚未添加托管群，点击上方「从已加 QQ 群中选取」或直接输入群号添加</span>';
+        return;
+      }
+      box.innerHTML = list.map(gid => {
+        const meta = groupsMeta.find(x => x.group_id === gid);
+        const name = meta && meta.alias ? meta.alias : `群 ${gid}`;
+        const active = gid === selectedGroup ? "active" : "";
+        const canRemove = list.length > 1;
+        return `
+          <div class="entity-chip ${active}">
+            <span><b>${esc(name)}</b> <span class="sub">${esc(gid)}</span></span>
+            <button class="chip-action" type="button" title="编辑此群独立配置" onclick="selectActiveGroup('${esc(gid)}')">配置</button>
+            ${canRemove ? `<button class="chip-action del" type="button" title="移出托管列表（保留本地历史记忆）" onclick="removeManagedGroupAction('${esc(gid)}')">✕</button>` : ""}
+          </div>
+        `;
+      }).join("");
+    }
+
+    function renderQqGroupPicker() {
+      const box = $("qqGroupPickerList");
+      if (!box) return;
+      const q = ($("qqGroupPickerSearch").value || "").trim().toLowerCase();
+      const filtered = qqGroupsCache.filter(g => {
+        if (!q) return true;
+        return `${g.group_name || ""} ${g.group_id || ""}`.toLowerCase().includes(q);
+      });
+      if (!filtered.length) {
+        box.innerHTML = '<div class="metric-sub">没有找到匹配的 QQ 群（若 QQ 未上线，可直接在上方手动输入群号添加）</div>';
+        return;
+      }
+      box.innerHTML = filtered.map(g => {
+        const managed = availableGroups.includes(g.group_id);
+        return `
+          <div class="picker-item">
+            <div style="min-width:0;">
+              <div class="p-name">${esc(g.group_name || ("群 " + g.group_id))}</div>
+              <div class="p-sub">${esc(g.group_id)} · ${g.member_count || 0} 人</div>
+            </div>
+            ${managed
+              ? '<span class="pill ok" style="padding:2px 8px;font-size:11px;">已托管</span>'
+              : `<button class="btn primary" type="button" style="padding:4px 9px;font-size:11.5px;" onclick="addManagedGroupAction('${esc(g.group_id)}', '${esc(g.group_name || "")}')">➕ 加入</button>`
+            }
+          </div>
+        `;
+      }).join("");
+    }
+
+    async function openQqGroupPicker() {
+      const panel = $("qqGroupPickerPanel");
+      panel.classList.add("open");
+      $("qqGroupPickerList").innerHTML = '<div class="metric-sub">正在从在线 QQ 拉取群列表…</div>';
+      try {
+        const res = await apiJson("/api/app/qq-groups");
+        qqGroupsCache = res.items || [];
+        if (!res.available && res.message) {
+          $("qqGroupPickerList").innerHTML = `<div class="metric-sub">${esc(res.message)}</div>`;
+          return;
+        }
+        renderQqGroupPicker();
+      } catch (err) {
+        $("qqGroupPickerList").innerHTML = `<div class="metric-sub">拉取失败：${esc(err.message)}</div>`;
+      }
+    }
+
+    async function addManagedGroupAction(gid, alias = "") {
+      const cleanId = String(gid || "").trim();
+      if (!cleanId || !/^\d+$/.test(cleanId)) return showToast("请输入有效的纯数字 QQ 群号");
+      const restartNow = Boolean(currentAppState && currentAppState.whale_running)
+        ? confirm(`确认将群 ${alias ? alias + " (" + cleanId + ")" : cleanId} 加入托管并立即重启鲸鲸生效吗？\n点「取消」则仅先保存，稍后统一重启。`)
+        : false;
+      try {
+        const res = await apiJson("/api/app/groups/add", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ group_id: cleanId, alias: String(alias || "").trim(), restart_if_running: restartNow }),
+        });
+        $("addGroupIdInput").value = "";
+        $("addGroupAliasInput").value = "";
+        if (!restartNow) $("managedGroupsRestartHint").style.display = "inline";
+        showToast(res.restarted ? `已加入群 ${cleanId}，鲸鲸正在重启接管…` : `已将群 ${cleanId} 加入托管列表`);
+        await Promise.all([loadAppState(), loadOverview()]);
+        renderManagedGroupChips();
+        renderQqGroupPicker();
+      } catch (err) {
+        showToast("添加托管群失败：" + err.message);
+      }
+    }
+
+    async function removeManagedGroupAction(gid) {
+      if (!confirm(`确定将 ${formatGroupLabel(gid)} 移出托管列表吗？\n（仅停止接管，本地磁盘里的历史记忆和聊天库都会保留，随时可以加回来）`)) return;
+      const restartNow = Boolean(currentAppState && currentAppState.whale_running);
+      try {
+        const res = await apiJson("/api/app/groups/remove", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ group_id: gid, restart_if_running: restartNow }),
+        });
+        showToast(res.restarted ? `已移出群 ${gid}，鲸鲸正在平滑重启…` : `已移出群 ${gid}`);
+        await Promise.all([loadAppState(), loadOverview()]);
+        renderManagedGroupChips();
+        renderQqGroupPicker();
+      } catch (err) {
+        showToast("移出托管群失败：" + err.message);
+      }
+    }
+
+    function renderGroupBotList() {
+      const box = $("gpBotList");
+      if (!box) return;
+      if (!currentGroupBots.length) {
+        box.innerHTML = '<span class="metric-sub">本群暂未配置其他机器人（不会误伤普通群友，也不会受其他群机器人名单影响）</span>';
+        return;
+      }
+      box.innerHTML = currentGroupBots.map((b, idx) => {
+        const isSilent = b.kind === "silent";
+        const badge = isSilent
+          ? '<span class="pill neutral" style="padding:1px 7px;font-size:11px;">工具静默</span>'
+          : '<span class="pill accent" style="padding:1px 7px;font-size:11px;">聊天避让</span>';
+        const label = b.name || ("QQ " + b.user_id);
+        const sub = b.user_id ? `<span class="sub">${esc(b.user_id)}</span>` : "";
+        return `
+          <div class="entity-chip">
+            ${badge}
+            <span><b>${esc(label)}</b> ${sub}</span>
+            <button class="chip-action" type="button" title="切换机器人类型（工具静默 / 聊天避让）" onclick="toggleGroupBotKind(${idx})">切类型</button>
+            <button class="chip-action del" type="button" title="从本群移除" onclick="removeGroupBot(${idx})">✕</button>
+          </div>
+        `;
+      }).join("");
+    }
+
+    async function persistGroupBotsOnly() {
+      const gid = ($("gpGroupSelector") && $("gpGroupSelector").value) || selectedGroup;
+      try {
+        await apiJson(withGroup("/api/group/profile"), {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ group: gid || undefined, overrides: { bots: currentGroupBots }, replace: false }),
+        });
+        showToast(`已更新 ${formatGroupLabel(gid)} 的本群机器人列表并立即生效`);
+        await loadGroupProfile();
+      } catch (err) {
+        showToast("保存本群机器人失败：" + err.message);
+      }
+    }
+
+    async function addGroupBotItem(name, userId, kind) {
+      const n = String(name || "").trim();
+      const u = String(userId || "").trim();
+      if (!n && !u) return showToast("请至少填写机器人昵称或 QQ 号");
+      if (currentGroupBots.some(b => (u && b.user_id === u) || (!u && n && b.name.toLowerCase() === n.toLowerCase()))) {
+        return showToast("该机器人已在本群列表中");
+      }
+      currentGroupBots.push({ name: n, user_id: u, kind: kind === "chat" ? "chat" : "silent" });
+      $("gpBotNameInput").value = "";
+      $("gpBotUidInput").value = "";
+      renderGroupBotList();
+      await persistGroupBotsOnly();
+    }
+
+    async function toggleGroupBotKind(idx) {
+      if (!currentGroupBots[idx]) return;
+      currentGroupBots[idx].kind = currentGroupBots[idx].kind === "silent" ? "chat" : "silent";
+      renderGroupBotList();
+      await persistGroupBotsOnly();
+    }
+
+    async function removeGroupBot(idx) {
+      if (!currentGroupBots[idx]) return;
+      currentGroupBots.splice(idx, 1);
+      renderGroupBotList();
+      await persistGroupBotsOnly();
+    }
+
+    function renderMemberPicker() {
+      const box = $("memberPickerList");
+      if (!box) return;
+      const q = ($("memberPickerSearch").value || "").trim().toLowerCase();
+      const filtered = groupMembersCache.filter(m => {
+        if (!q) return true;
+        return `${m.name || ""} ${m.nickname || ""} ${m.user_id || ""}`.toLowerCase().includes(q);
+      });
+      if (!filtered.length) {
+        box.innerHTML = '<div class="metric-sub">未找到匹配的群成员（也可直接在上方手填昵称/QQ 添加）</div>';
+        return;
+      }
+      box.innerHTML = filtered.slice(0, 60).map(m => {
+        const added = currentGroupBots.some(b => b.user_id === m.user_id);
+        return `
+          <div class="picker-item">
+            <div style="min-width:0;">
+              <div class="p-name">${esc(m.name || m.user_id)}</div>
+              <div class="p-sub">${esc(m.user_id)}</div>
+            </div>
+            ${added
+              ? '<span class="pill ok" style="padding:2px 8px;font-size:11px;">已添加</span>'
+              : `<button class="btn primary" type="button" style="padding:4px 9px;font-size:11.5px;" onclick="pickMemberAsBot('${esc(m.name || "")}', '${esc(m.user_id)}')">选为Bot</button>`
+            }
+          </div>
+        `;
+      }).join("");
+    }
+
+    function pickMemberAsBot(name, uid) {
+      $("gpBotNameInput").value = name;
+      $("gpBotUidInput").value = uid;
+      const kind = $("gpBotKindSelect").value || "silent";
+      addGroupBotItem(name, uid, kind);
+      renderMemberPicker();
+    }
+
+    async function openMemberPicker() {
+      const panel = $("memberPickerPanel");
+      panel.classList.add("open");
+      $("memberPickerList").innerHTML = '<div class="metric-sub">正在拉取本群成员列表…</div>';
+      try {
+        const gid = ($("gpGroupSelector") && $("gpGroupSelector").value) || selectedGroup;
+        const res = await apiJson(`/api/group/members?group=${encodeURIComponent(gid || "")}`);
+        groupMembersCache = res.items || [];
+        if (!res.available) {
+          $("memberPickerList").innerHTML = '<div class="metric-sub">鲸鲸未上线或暂未获取到本群成员，可直接在上方手动填写昵称/QQ 添加</div>';
+          return;
+        }
+        renderMemberPicker();
+      } catch (err) {
+        $("memberPickerList").innerHTML = `<div class="metric-sub">拉取成员失败：${esc(err.message)}</div>`;
+      }
+    }
 
     async function loadGroupProfile() {
+      renderManagedGroupChips();
       try {
         const data = await apiJson(withGroup("/api/group/profile"));
         const ov = data.overrides || {};
         const defs = data.defaults || {};
-        GP_TEXT_IDS.forEach(k => {
-          const el = $("gp_" + k);
-          if (!el) return;
-          if (k === "alias") {
-            el.value = ov[k] ?? "";
-          } else {
-            el.value = (k in ov) ? (ov[k] === "" ? "-" : ov[k]) : "";
-            el.placeholder = defs[k] ? `留空跟随全局（当前：${defs[k]}）` : "留空跟随全局";
-          }
-        });
+        $("gp_alias").value = ov.alias ?? "";
         GP_NUM_IDS.forEach(k => {
           const el = $("gp_" + k);
           if (!el) return;
@@ -3144,10 +3467,10 @@
             el.options[0].textContent = `跟随全局默认（${defLabel}）`;
           }
         });
-        const ovCount = Object.keys(ov).filter(k => k !== "alias").length;
-        $("gpStatusHint").textContent = ovCount > 0
-          ? `群 ${data.group_id} 当前有 ${ovCount} 项独立覆盖配置（修改保存后立即热生效，无需重启）。`
-          : `群 ${data.group_id} 当前全部跟随全局默认配置；修改任意项后点击保存即对该群单独生效。`;
+        currentGroupBots = Array.isArray(data.bots) ? data.bots.map(b => ({ ...b })) : [];
+        renderGroupBotList();
+        const ovCount = Object.keys(ov).filter(k => k !== "alias" && k !== "bots").length;
+        $("gpStatusHint").textContent = `群 ${data.group_id}：${ovCount} 项节律/开关覆写，${currentGroupBots.length} 个本群专属机器人（均仅对本群生效，保存立即热更新）。`;
       } catch (err) {
         showToast("读取分群配置失败：" + err.message);
       }
@@ -3156,19 +3479,13 @@
     async function saveGroupProfile(resetAll = false) {
       const gid = ($("gpGroupSelector") && $("gpGroupSelector").value) || selectedGroup;
       const overrides = {};
-      if (!resetAll) {
-        GP_TEXT_IDS.forEach(k => {
-          const el = $("gp_" + k);
-          if (!el) return;
-          const v = el.value.trim();
-          if (k === "alias") {
-            overrides[k] = v || null;
-          } else if (v === "-") {
-            overrides[k] = "";
-          } else {
-            overrides[k] = v === "" ? null : v;
-          }
-        });
+      if (resetAll) {
+        // 仅重置节律与开关为跟随全局，保留群备注与本群机器人名单防误清
+        overrides.alias = $("gp_alias").value.trim() || null;
+        overrides.bots = currentGroupBots;
+      } else {
+        overrides.alias = $("gp_alias").value.trim() || null;
+        overrides.bots = currentGroupBots;
         GP_NUM_IDS.forEach(k => {
           const el = $("gp_" + k);
           if (!el) return;
@@ -3188,8 +3505,9 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ group: gid || undefined, overrides, replace: resetAll }),
         });
-        showToast(resetAll ? `已将群 ${gid} 恢复为全部跟随全局` : `已保存群 ${gid} 的独立配置并立即生效`);
+        showToast(resetAll ? `已将群 ${gid} 的节律与开关恢复为跟随全局` : `已保存群 ${gid} 的独立配置并立即生效`);
         await Promise.all([loadGroupProfile(), loadOverview()]);
+        renderManagedGroupChips();
       } catch (err) {
         showToast("保存分群配置失败：" + err.message);
       }
@@ -3305,12 +3623,20 @@
       }
     });
 
+    $("openQqGroupPickerBtn").addEventListener("click", openQqGroupPicker);
+    $("closeQqGroupPickerBtn").addEventListener("click", () => $("qqGroupPickerPanel").classList.remove("open"));
+    $("qqGroupPickerSearch").addEventListener("input", renderQqGroupPicker);
+    $("addGroupBtn").addEventListener("click", () => addManagedGroupAction($("addGroupIdInput").value, $("addGroupAliasInput").value));
+    $("openMemberPickerBtn").addEventListener("click", openMemberPicker);
+    $("closeMemberPickerBtn").addEventListener("click", () => $("memberPickerPanel").classList.remove("open"));
+    $("memberPickerSearch").addEventListener("input", renderMemberPicker);
+    $("gpAddBotBtn").addEventListener("click", () => addGroupBotItem($("gpBotNameInput").value, $("gpBotUidInput").value, $("gpBotKindSelect").value));
     $("gpGroupSelector").addEventListener("change", (e) => {
       if (e.target.value) selectActiveGroup(e.target.value);
     });
     $("gpSaveBtn").addEventListener("click", () => saveGroupProfile(false));
     $("gpResetBtn").addEventListener("click", () => {
-      if (confirm("确定清除本群所有独立覆盖项，全部恢复跟随全局默认吗？")) saveGroupProfile(true);
+      if (confirm("确定将本群的发言节律与能力开关恢复为跟随全局默认吗？（会保留群备注与本群机器人列表）")) saveGroupProfile(true);
     });
     $("groupSwitcher").addEventListener("change", (e) => {
       if (e.target.value) selectActiveGroup(e.target.value);
