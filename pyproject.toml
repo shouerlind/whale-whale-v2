@@ -1,6 +1,6 @@
 [project]
 name = "whale-whale-v2"
-version = "0.1.0"
+version = "2.1.0"
 description = "Lightweight agentic QQ group companion with file-based memory and sleep-time consolidation"
 readme = "README.md"
 requires-python = ">=3.12"
