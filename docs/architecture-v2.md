@@ -33,20 +33,24 @@
         ▼
 [3. 透明记忆台]  workspace/ Markdown 卡片 + SQLite L0
    ├── SOUL.md            核心人格与表达底线
-   ├── GROUP.md           群聊氛围与背景信息
+   ├── GROUP.md           群聊氛围与背景信息（支持低频 14 天周期自动刷新）
    ├── JARGON.md          群内黑话与常用词词典
+   ├── STYLE_EXAMPLES.md  本群真人神回复范例库（夜间采矿 + 零 LLM 历史挖掘）
    ├── HABITS.md          已确认生效的相处习惯
    ├── HABITS_PENDING.md  待主人审批的候选习惯草稿
-   ├── PEOPLE/*.md        按群友划分的印象卡（仅加载当前发言人）
+   ├── PEOPLE/*.md        按群友划分的印象卡与相处尺度（仅加载当前发言人）
    ├── DAILY/*.md         按天归档的群聊摘要
+   ├── STICKERS/          本地与自动收录的表情包库（强制 30 分钟沉淀期）
+   ├── group_profile.json 单群独立覆写配置与本群专属机器人列表（热生效）
    ├── life_state.json    独立存放的作息与一次性状态（默认不注入回复提示词）
    └── v2_l0.db           不可变聊天原话流水与 FTS5 索引
         │
         ▲ （定时 / 手动触发离线整理）
 [4. 睡眠期离线整理]  Sleep Consolidator
-   ├── 基于增量游标消化未处理原话，更新 PEOPLE/*.md 与 DAILY/*.md
-   ├── 从多轮上下文归纳群内新梗并写入 JARGON.md
+   ├── 基于增量双游标消化未处理原话，更新 PEOPLE/*.md（含相处尺度）与 DAILY/*.md
+   ├── 从多轮上下文归纳群内新梗并写入 JARGON.md，同步采矿真人神回复写入 STYLE_EXAMPLES.md
    ├── 结合群友纠偏与互动反思提炼候选规范，写入 HABITS_PENDING.md 等待审批
+   ├── 按周期（默认 14 天）结合近期大事记与活跃画像温和自动刷新 GROUP.md
    └── 每次自动写入前自动创建记忆快照，支持 Diff 对比与回滚
 ```
 
@@ -75,8 +79,8 @@
 配置 `WHALE2_EXTRA_GROUP_IDS`（逗号分隔）后，单进程即可共享一条 OneBot 11 连接与模型/视觉缓存同时托管多个 QQ 群（由 `runtime/multigroup.py` 协调）：
 
 - **主群零迁移**：主群（`WHALE2_GROUP_ID`）继续使用根目录 `workspace/` 与 `data/v2_l0.db`。
-- **副群物理隔离**：每个副群自动拥有独立目录 `workspace/GROUPS/<群号>/`、`data/groups/<群号>/v2_l0.db`、`data/groups/<群号>/shadow_log.jsonl` 与独立时光快照，发言配额、冷场节律与夜间记忆整理完全独立，杜绝跨群串台。
-- **人设继承与独立覆盖**：副群默认继承主群 `workspace/SOUL.md`，在管理台顶部切换群聊并保存副群 `SOUL.md` 后即转为该群独立人设。
+- **副群物理隔离**：每个副群自动拥有独立目录 `workspace/GROUPS/<群号>/`、`data/groups/<群号>/v2_l0.db`、`data/groups/<群号>/shadow_log.jsonl` 与独立时光快照，发言配额、冷场节律、本群机器人名单（`group_profile.json`）与夜间记忆整理完全独立，杜绝跨群串台或跨群过度保护。
+- **人设继承与独立覆盖**：副群默认继承主群 `workspace/SOUL.md`，在管理台吸顶顶栏切换群聊并保存副群 `SOUL.md` 后即转为该群独立人设。
 
 ### 运维与可观测性
 - **进程内嵌入式运行时**：桌面宿主通过 `desktop/embedded.py` 在工作线程内直接驱动异步主循环并与本机管理台共享状态，减少多进程切换与端口转发开销。[群聊设计依据](chat-research.md)
