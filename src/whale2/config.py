@@ -91,6 +91,7 @@ class Settings(BaseSettings):
     stale_cutoff_seconds: int = 120
     sleep_hour: int = 3
     sleep_minute: int = 30
+    group_refresh_days: int = 14  # 每隔 N 天在夜间整理后温和刷新一次 GROUP.md（0=关闭，长周期兼顾缓存稳定与防过时）
 
     # 冷场低频冒泡（基于 v2_l0.db 白天真实静默分布校准为 20 分钟；日程仍与回复提示词物理隔离）
     proactive_enabled: bool = True

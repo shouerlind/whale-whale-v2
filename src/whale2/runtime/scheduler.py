@@ -35,6 +35,11 @@ SLEEP_CATCHUP_DELAY_SECONDS = 30.0
 SLEEP_CATCHUP_GAP_SECONDS = 20 * 3600.0
 SLEEP_CATCHUP_MAX_AGE_SECONDS = 48 * 3600.0
 
+# 群背景 GROUP.md 低频自动刷新（默认每 14 天，且需具备足够近期群聊证据，兼顾前缀缓存稳定与资料新鲜度）
+GROUP_REFRESH_CURSOR_KEY = "last_group_refresh_ms"
+GROUP_REFRESH_MIN_MESSAGES = 80
+GROUP_REFRESH_MIN_DAILY_DAYS = 2
+
 
 def should_start_cold_chat(
     now: datetime,
@@ -174,6 +179,113 @@ class BackgroundScheduler:
             return len(batch), None, f"睡眠整理失败，已完成 {len(processed)} 条，稍后从失败批次重试。"
         return len(batch), report, "ok"
 
+    async def maybe_refresh_group_vibe(
+        self,
+        now: datetime | None = None,
+        *,
+        force: bool = False,
+    ) -> bool:
+        """
+        低频周期刷新 GROUP.md（默认每 14 天一次）：
+        1. 首次尚未记录游标时，以现有 GROUP.md 修改时间为基准（刚手工编辑完不会当晚立刻覆写）；
+        2. 需满足近期有足够新群聊证据（至少 2 天大事记或 80 条真人消息），避免素材不足乱改；
+        3. 写入前确保有记忆快照，失败绝不覆盖旧版。
+        """
+        if self.sleeper is None or self.ctx.workspace is None:
+            return False
+        refresh_days = int(getattr(self.ctx.settings, "group_refresh_days", 14) or 0)
+        if not force and refresh_days <= 0:
+            return False
+
+        cur = to_cst(now) if now is not None else datetime.now(tz=CST)
+        cur_ms = int(cur.timestamp() * 1000)
+        interval_ms = refresh_days * 86400 * 1000
+
+        raw_last = self.ctx.l0_store.get_kv(GROUP_REFRESH_CURSOR_KEY)
+        last_ms: int | None = None
+        if raw_last and raw_last.isdigit():
+            last_ms = int(raw_last)
+        else:
+            group_file = self.ctx.workspace.root / "GROUP.md"
+            if group_file.is_file():
+                try:
+                    last_ms = int(group_file.stat().st_mtime * 1000)
+                except OSError:
+                    last_ms = None
+
+        if not force and last_ms is not None and (cur_ms - last_ms) < interval_ms:
+            return False
+
+        lookback_days = max(7, min(30, refresh_days if refresh_days > 0 else 14))
+        since_ms = cur_ms - lookback_days * 86400 * 1000
+        recent_daily = self.ctx.workspace.render_recent_daily(
+            days=lookback_days,
+            max_items_per_day=8,
+        )
+        daily_day_count = len(self.ctx.workspace._recent_daily_files(max_days=lookback_days))
+        recent_msgs = self.ctx.l0_store.messages_since(since_ms, limit=1000)
+        human_msgs = [
+            m for m in recent_msgs if not m.is_self and not self.sleeper._is_peer_bot(m)
+        ]
+        if not force and daily_day_count < GROUP_REFRESH_MIN_DAILY_DAYS and len(human_msgs) < GROUP_REFRESH_MIN_MESSAGES:
+            return False
+
+        active_speakers = len({m.user_id for m in human_msgs if m.user_id})
+        hour_buckets: dict[int, int] = {}
+        for m in human_msgs:
+            h = datetime.fromtimestamp(m.ts_ms / 1000.0, tz=CST).hour
+            hour_buckets[h] = hour_buckets.get(h, 0) + 1
+        top_hours = sorted(hour_buckets, key=lambda h: hour_buckets[h], reverse=True)[:4]
+        top_hours_text = "、".join(f"{h:02d}点" for h in sorted(top_hours)) if top_hours else "暂无"
+        activity_summary = (
+            f"近 {lookback_days} 天统计到样本消息 {len(human_msgs)} 条，活跃群友约 {active_speakers} 人，"
+            f"最活跃时段集中在 {top_hours_text}。"
+        )
+
+        from whale2.runtime.group_profile import load_group_profile, normalize_bots_list
+
+        profile = load_group_profile(self.ctx.workspace.root)
+        bot_descriptions: list[str] = []
+        raw_bots = profile.get("bots")
+        structured_bots = normalize_bots_list(raw_bots) if isinstance(raw_bots, list) else []
+        if structured_bots:
+            for bot in structured_bots:
+                label = bot.get("name") or f"QQ {bot.get('user_id', '')}"
+                if bot.get("kind") == "chat":
+                    bot_descriptions.append(f"{label}（聊天类机器人，注意避让、勿当真人搭话）")
+                else:
+                    bot_descriptions.append(f"{label}（播报/工具类机器人，忽略即可）")
+        else:
+            for name in sorted(self.ctx.settings.peer_bot_names):
+                bot_descriptions.append(f"{name}（聊天类机器人，注意避让、勿当真人搭话）")
+            for name in sorted(self.ctx.settings.silent_peer_bot_names):
+                bot_descriptions.append(f"{name}（播报/工具类机器人，忽略即可）")
+
+        alias = str(profile.get("alias") or "").strip()
+        gid = self.ctx.settings.group_id.strip()
+        group_label = f"{alias}（{gid}）" if (alias and gid) else (alias or gid)
+
+        if self.ctx.snapshots is not None:
+            try:
+                self.ctx.snapshots.create_snapshot(reason="group_profile_refresh")
+            except Exception as exc:
+                print(f"[snapshot] 刷新 GROUP.md 前快照失败（不阻断）: {exc!r}", flush=True)
+
+        updated = await self.sleeper.refresh_group_profile(
+            recent_daily=recent_daily,
+            activity_summary=activity_summary,
+            group_label=group_label,
+            bot_descriptions=bot_descriptions,
+        )
+        if not updated:
+            return False
+        self.ctx.l0_store.set_kv(GROUP_REFRESH_CURSOR_KEY, str(cur_ms))
+        print(
+            f"[sleep] 已周期刷新 GROUP.md（周期 {refresh_days} 天，样本 {len(human_msgs)} 条 / 大事记 {daily_day_count} 天）",
+            flush=True,
+        )
+        return True
+
     async def _notify_pending_habits_if_any(
         self,
         *,
@@ -309,6 +421,11 @@ class BackgroundScheduler:
                 f"更新群友卡 {len(report.updated_people)} 位{pending_log}",
                 flush=True,
             )
+            try:
+                async with self.ctx.sleep_lock:
+                    await self.maybe_refresh_group_vibe()
+            except Exception as exc:
+                print(f"[sleep] 周期刷新 GROUP.md 异常（已跳过）: {exc!r}", flush=True)
             await self._notify_pending_habits_if_any(trigger="定时整理", count=count, report=report)
 
     async def run_checkin_once(self, now: datetime | None = None) -> BreezeCheckinResult | None:

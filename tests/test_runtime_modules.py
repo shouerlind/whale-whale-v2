@@ -294,3 +294,114 @@ async def test_windows_proactor_10054_filter_silences_benign_reset_only() -> Non
         assert len(forwarded) == 1 and forwarded[0]["exception"] is real_err
     finally:
         loop.set_exception_handler(old)
+
+
+async def test_periodic_group_vibe_refresh_gates_snapshot_and_fallback(tmp_path: Path) -> None:
+    import os
+    from whale2.brain.sleep import SleepConsolidator
+    from whale2.llm import LLMResponse
+    from whale2.memory.life import LifeController
+    from whale2.memory.workspace import MemoryWorkspace
+    from whale2.runtime.group_profile import save_group_profile
+    from whale2.runtime.scheduler import GROUP_REFRESH_CURSOR_KEY
+    from whale2.runtime.storage import WorkspaceSnapshotManager
+
+    ws = MemoryWorkspace(tmp_path / "ws")
+    original_group = "# GROUP · 测试群\n\n- 定位：旧版熟人测试群。\n- 话题：老旧话题。"
+    ws.update_group_vibe(original_group)
+    ws.upsert_jargon("专武", "顺手的专用工具", source="群内归纳，3 人使用")
+    save_group_profile(
+        ws.root,
+        {
+            "alias": "测试小群",
+            "bots": [{"name": "播报酱", "user_id": "9001", "kind": "silent"}],
+        },
+    )
+
+    class _StubLLM:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.prompts: list[str] = []
+            self.reply_text = ""
+
+        async def chat(self, messages, **_kwargs) -> LLMResponse:
+            self.calls += 1
+            self.prompts.append(messages[-1]["content"])
+            return LLMResponse(content=self.reply_text, model="sleep-m", usage={}, latency_ms=5)
+
+    llm = _StubLLM()
+    life = LifeController(ws.root / "life_state.json")
+    l0 = L0Store(":memory:")
+    snaps = WorkspaceSnapshotManager(ws.root, tmp_path / "snapshots")
+    try:
+        settings = Settings(
+            _env_file=None,
+            group_id="123456",
+            workspace_dir=ws.root,
+            shadow_log_path=tmp_path / "shadow.jsonl",
+            group_refresh_days=14,
+        )
+        ctx = GroupContext(settings, l0, workspace=ws, life=life, snapshots=snaps)
+        sleeper = SleepConsolidator(llm, ws, life, model="sleep-m", store=l0)
+        ch = _FakeChannel()
+        async def _noop_sleep() -> str:
+            return "ok"
+
+        scheduler = BackgroundScheduler(
+            ctx,
+            brain=None,
+            delivery=DeliveryPipeline(ctx, ch),
+            owner_router=OwnerCommandRouter(ctx, ch, run_manual_sleep=_noop_sleep),
+            sleeper=sleeper,
+        )
+        now = datetime(2026, 12, 21, 3, 30, tzinfo=CST)
+
+        # 1. 刚修改的 GROUP.md（未满 14 天）应跳过
+        fresh_ts = (now - timedelta(days=2)).timestamp()
+        os.utime(ws.root / "GROUP.md", (fresh_ts, fresh_ts))
+        assert await scheduler.maybe_refresh_group_vibe(now=now) is False
+        assert llm.calls == 0
+
+        # 2. 超过 14 天但近期既无大事记也无足够消息，应跳过
+        old_ts = (now - timedelta(days=16)).timestamp()
+        os.utime(ws.root / "GROUP.md", (old_ts, old_ts))
+        assert await scheduler.maybe_refresh_group_vibe(now=now) is False
+        assert llm.calls == 0
+
+        # 补充近两周大事记，满足证据门控
+        daily_dir = ws.root / "DAILY"
+        daily_dir.mkdir(parents=True, exist_ok=True)
+        (daily_dir / "2026-12-19.md").write_text("# 群聊大事记 · 2026-12-19\n\n- 大家折腾输入法和AI工具\n", encoding="utf-8")
+        (daily_dir / "2026-12-20.md").write_text("# 群聊大事记 · 2026-12-20\n\n- 群里斗图接龙非常热闹\n", encoding="utf-8")
+
+        # 3. 模型返回畸形过短文本时：绝不覆盖原 GROUP.md 且不推进游标
+        llm.reply_text = "太短了"
+        assert await scheduler.maybe_refresh_group_vibe(now=now) is False
+        assert llm.calls == 1
+        assert ws.group_vibe == original_group
+        assert l0.get_kv(GROUP_REFRESH_CURSOR_KEY) is None
+
+        # 4. 正常输出：更新 GROUP.md、带上结构化 Bot 提示、留快照并推进游标
+        llm.reply_text = (
+            "# GROUP · 测试小群（123456）\n\n"
+            "- **定位**：熟人高活跃测试小群。\n"
+            "- **近期高频话题**：输入法折腾、AI 工具与表情包斗图。\n"
+            "- **群内其他机器人**：`播报酱` 为播报工具机器人，忽略即可。"
+        )
+        assert await scheduler.maybe_refresh_group_vibe(now=now) is True
+        assert llm.calls == 2
+        assert "播报酱" in llm.prompts[-1]
+        assert "输入法折腾" in ws.group_vibe
+        assert l0.get_kv(GROUP_REFRESH_CURSOR_KEY) == str(int(now.timestamp() * 1000))
+        assert len(snaps.list_snapshots()) >= 1
+
+        # 5. 刚刷新完，3 天后再查应跳过
+        assert await scheduler.maybe_refresh_group_vibe(now=now + timedelta(days=3)) is False
+        assert llm.calls == 2
+
+        # 6. 关闭开关（group_refresh_days=0）时哪怕过了 30 天也不触发
+        ctx.settings = settings.model_copy(update={"group_refresh_days": 0})
+        assert await scheduler.maybe_refresh_group_vibe(now=now + timedelta(days=30)) is False
+        assert llm.calls == 2
+    finally:
+        l0.close()

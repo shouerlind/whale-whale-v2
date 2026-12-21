@@ -50,6 +50,18 @@ SLEEP_SYSTEM_PROMPT = """你是鲸鲸的睡眠期离线记忆整理代理（Slee
 5. 重点看明确引用后别人怎么接、当事人是否跟着玩。有明确证据时在 rapport 写清此人的相处尺度（比如「能随便互损回撩」「偏好温和别怼」「提某事时别开玩笑」），不因一次自嘲给人乱贴标签；没有新证据时 rapport 留空，系统会自动保留旧卡里的相处尺度。style_examples 只挑本批里群友接得特别地道、好笑或走心的 0–2 组真人原话对（必须原样摘自真人，没有亮点就返回 []）。
 6. JSON 格式铁律：所有字符串值内部严禁出现英文双引号 "，需要引用请一律用中文「」引号。"""
 
+GROUP_REFRESH_SYSTEM_PROMPT = """你是鲸鲸的周期性群像整理代理。每隔较长时间（通常 2 周），你结合旧版 GROUP.md、近期群聊大事记、已确认黑话与本群活跃统计，温和增量更新这份群聊背景文档（GROUP.md）。
+
+直接输出更新后的完整 Markdown 内容（不要包裹 ```markdown 代码块，不要输出额外解释），并严格遵守以下要求：
+1. **结构精炼**：第一行保留 `# GROUP · ...` 标题，正文 5–8 条 `- ` 要点，总字数控制在 160–420 字之间，简洁易读。
+2. **温和增量，保留核心定位**：保留旧版里仍然成立的群定位与相处底线；把明显过时的旧工具名、旧阶段描述（如「刚进群」）或不再聊的话题替换成近期高频话题与真实氛围。
+3. **只写群像，不重复代码已兜底的项**：
+   - 不要写静态的「句长中位 X 字 / 标点占比 X%」（系统会实时统计当场聊天节奏）；
+   - 不要重复写 SOUL.md 的人设细则或说话禁令；
+   - 不要把具体某一天的偶发琐事、机器人自己的生活事件写进长期群背景。
+4. **群内其他机器人对齐现实**：严格以[当前本群已配置机器人]为准简要注明（避免当成真人搭话）；若列表为空，则不要臆造机器人名字。
+5. **尊重原汁原味氛围**：客观概括群里真实的玩梗风格、笑声习惯和互动热度，不要强行净化或端着说教。"""
+
 
 def _strip_rapport_prefix(text: str) -> tuple[bool, str]:
     body = " ".join((text or "").split()).lstrip("-•* ").strip()
@@ -484,3 +496,71 @@ class SleepConsolidator:
             daily_file.write_text(content + "\n", encoding="utf-8")
 
         return report
+
+    async def refresh_group_profile(
+        self,
+        *,
+        recent_daily: str = "",
+        activity_summary: str = "",
+        group_label: str = "",
+        bot_descriptions: list[str] | None = None,
+    ) -> str | None:
+        """
+        低频周期刷新 GROUP.md：结合旧版群背景、近两周大事记、已确认黑话与本群机器人名单，
+        温和淘汰过时话题并保持核心定位；任何异常或畸形输出都绝不覆盖原 GROUP.md。
+        """
+        current_group = self.workspace.group_vibe
+        jargon_terms = self.workspace.list_jargon_terms(max_terms=60)
+        parts: list[str] = []
+        if group_label:
+            parts.append(f"[当前群标识]\n{group_label}")
+        if current_group:
+            parts.append(f"[当前旧版 GROUP.md]\n{current_group}")
+        if activity_summary:
+            parts.append(f"[近期群活跃统计（仅作参考，不要生硬抄数字）]\n{activity_summary}")
+        if bot_descriptions is not None:
+            bot_text = "\n".join(f"- {b}" for b in bot_descriptions) if bot_descriptions else "（无其他机器人）"
+            parts.append(f"[当前本群已配置机器人（以此为准）]\n{bot_text}")
+        if recent_daily:
+            parts.append(f"[近期群聊大事记]\n{recent_daily}")
+        if jargon_terms:
+            parts.append(f"[群内已收录高频词/黑话]\n{', '.join(jargon_terms)}")
+        if len(parts) <= 1:
+            return None
+
+        try:
+            resp = await self.llm.chat(
+                [
+                    {"role": "system", "content": GROUP_REFRESH_SYSTEM_PROMPT},
+                    {"role": "user", "content": "\n\n".join(parts)},
+                ],
+                model=self.model,
+                temperature=0.3,
+                max_tokens=2048,
+                disable_thinking=self.disable_thinking,
+                json_mode=False,
+            )
+        except Exception as exc:
+            print(f"[sleep] 周期刷新 GROUP.md 调用失败（保留旧版）: {exc!r}", flush=True)
+            return None
+
+        raw = (resp.content or "").strip()
+        if raw.startswith("```"):
+            raw = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", raw)
+            raw = re.sub(r"\s*```$", "", raw).strip()
+        # 基本质量门禁：长度合理、含要点、无 Recall-loop 污染
+        bullet_count = sum(1 for line in raw.splitlines() if line.lstrip().startswith("- "))
+        if not (60 <= len(raw) <= 1500) or bullet_count < 2:
+            print(
+                f"[sleep] 周期刷新 GROUP.md 输出不合规范（len={len(raw)}, bullets={bullet_count}），保留旧版",
+                flush=True,
+            )
+            return None
+        if self.life.is_recall_loop_text(raw):
+            print("[sleep] 周期刷新 GROUP.md 触发防回环检查，保留旧版", flush=True)
+            return None
+        if not raw.startswith("#"):
+            title = f"# GROUP · {group_label}" if group_label else "# GROUP · 群聊氛围与背景"
+            raw = f"{title}\n\n{raw}"
+        self.workspace.update_group_vibe(raw)
+        return raw
