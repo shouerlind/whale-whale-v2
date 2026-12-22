@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import re
 import sqlite3
 from collections.abc import Callable
 from pathlib import Path
@@ -16,6 +17,19 @@ VISION_PROMPT = (
 )
 
 _MAX_IMAGE_BYTES = 6 * 1024 * 1024
+
+# 过滤上游模型安全策略/敏感词拒答套话，防止把报错文案存进 vision_cache 或当图片摘要喂给聊天大脑
+_VISION_REFUSAL_RE = re.compile(
+    r"系统检测到您当前输入|存在敏感内容|无法响应您的请求|违反.*(?:安全|内容)?政策|"
+    r"不符合安全(?:规范|策略)|不便(?:描述|处理|展示)|无法协助处理|"
+    r"(?:cannot|can't|unable to)\s+(?:assist|process|describe|fulfill)|content\s+policy",
+    re.IGNORECASE,
+)
+
+
+def is_vision_refusal(summary: str) -> bool:
+    text = (summary or "").strip()
+    return bool(text and _VISION_REFUSAL_RE.search(text))
 
 
 async def _reject_unsafe_redirect(request: httpx.Request) -> None:
@@ -134,7 +148,7 @@ class VisionCache:
 
             digest = hashlib.sha256(raw_bytes).hexdigest()
             cached = self.get_cached(digest)
-            if cached:
+            if cached and not is_vision_refusal(cached):
                 if on_described is not None:
                     try:
                         on_described(raw_bytes, mime, digest, cached)
@@ -178,7 +192,7 @@ class VisionCache:
                 summary = (
                     llm_resp.json()["choices"][0]["message"].get("content") or ""
                 ).strip()
-                if summary:
+                if summary and not is_vision_refusal(summary):
                     clean_summary = summary[:100]
                     self.put_cached(digest, clean_summary, ts_ms)
                     if on_described is not None:

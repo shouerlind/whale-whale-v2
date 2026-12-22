@@ -736,3 +736,28 @@ def test_bots_strictly_isolated_per_group_and_managed_group_add_remove(tmp_path:
     rem_res = sup.remove_managed_group("100003")
     assert rem_res["removed"] is True
     assert "100003" not in sup.settings.all_group_ids
+
+
+def test_per_group_reply_model_override_and_inherit(tmp_path: Path) -> None:
+    from whale2.runtime.group_profile import save_group_profile
+
+    s = Settings(
+        _env_file=None,
+        group_id="100001",
+        extra_group_ids="100002",
+        fast_model="planner-fast",
+        reply_model="default-reply",
+        workspace_dir=tmp_path / "workspace",
+        l0_db_path=tmp_path / "data" / "v2_l0.db",
+        shadow_log_path=tmp_path / "data" / "shadow_log.jsonl",
+        snapshots_dir=tmp_path / "data" / "snapshots",
+    )
+    save_group_profile(s.workspace_dir, {"reply_model": "group-a-reply"}, merge=True)
+    save_group_profile(s.workspace_dir / "GROUPS" / "100002", {"reply_model": "group-b-reply"}, merge=True)
+
+    assert s.for_group("100001").effective_reply_model == "group-a-reply"
+    assert s.for_group("100002").effective_reply_model == "group-b-reply"
+
+    # 清空单群 reply_model 后自动恢复继承全局 reply_model
+    save_group_profile(s.workspace_dir / "GROUPS" / "100002", {"reply_model": ""}, merge=True)
+    assert s.for_group("100002").effective_reply_model == "default-reply"

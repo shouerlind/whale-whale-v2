@@ -169,10 +169,18 @@ def test_web_console_settings_and_asset_endpoints(tmp_path: Path) -> None:
         code, saved = _http_json(
             base + "/api/app/settings",
             method="PUT",
-            body={"group_id": "100000001", "self_id": "10001", "bot_nicknames": "BotA"},
+            body={
+                "group_id": "100000001",
+                "self_id": "10001",
+                "bot_nicknames": "BotA",
+                "fast_model": "planner-fast",
+                "reply_model": "reply-persona",
+            },
         )
         assert code == 200 and saved["ok"] is True
         assert settings.group_id == "100000001"
+        assert settings.effective_reply_model == "reply-persona"
+        assert Settings(_env_file=None, fast_model="planner-fast", reply_model="").effective_reply_model == "planner-fast"
 
         # 未上传立绘时 /whale_mascot.png 返回 404，上传后立刻返回 200 PNG
         code_404, _ = _http_json(base + "/whale_mascot.png")

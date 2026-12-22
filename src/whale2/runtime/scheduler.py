@@ -24,9 +24,11 @@ PROACTIVE_ACTIVE_END = clock_time(23, 0)
 CHECKIN_INITIAL_DELAY_SECONDS = 10.0
 CHECKIN_INTERVAL_SECONDS = 3600.0
 
-# OneBot / QQ 在线探活：启动 15 秒后首次探活，之后每 3 分钟查一次 get_status，消除「假绿灯」
+# OneBot / QQ 在线探活：启动 15 秒后首次探活，之后每 3 分钟查一次 get_status，消除「假绿灯」；
+# 首次探到 online=false 时延迟 10 秒二次复核，避开 LLBot 每 20 分钟约 6-7 秒的协议层瞬断重连窗口。
 HEALTH_PROBE_INITIAL_DELAY_SECONDS = 15.0
 HEALTH_PROBE_INTERVAL_SECONDS = 180.0
+HEALTH_OFFLINE_RECHECK_SECONDS = 10.0
 
 # 睡眠期记忆固结：L0 持久游标键与单次整理上限（覆盖日均 1100-2000 条全量群聊，启动补消化最多回看 48 小时）
 SLEEP_BATCH_LIMIT = 2000
@@ -535,7 +537,7 @@ class BackgroundScheduler:
             except Exception as exc:
                 print(f"[proactive] 冷场起头异常（已跳过本轮）: {exc!r}", flush=True)
 
-    async def probe_onebot_health_once(self) -> bool | None:
+    async def probe_onebot_health_once(self, *, recheck_delay: float = 0.0) -> bool | None:
         """探测一次 OneBot WebSocket 连接与 QQ 登录态，更新 HealthMonitor。"""
         channel = self.delivery.channel
         connected = getattr(channel, "is_connected", None)
@@ -546,6 +548,10 @@ class BackgroundScheduler:
         if not callable(probe):
             return None
         online, detail = await probe()
+        if online is False and self.ctx.health.qq_online is not False and recheck_delay > 0:
+            # 避开协议端短瞬断重连窗口（约 6-7 秒），短复核确认真掉线再标离线
+            await asyncio.sleep(recheck_delay)
+            online, detail = await probe()
         if online is True:
             if self.ctx.health.qq_online is False:
                 print("[health] QQ 登录态已恢复在线（online=true）", flush=True)
@@ -585,7 +591,9 @@ class BackgroundScheduler:
             return
         while True:
             try:
-                await self.probe_onebot_health_once()
+                await self.probe_onebot_health_once(
+                    recheck_delay=HEALTH_OFFLINE_RECHECK_SECONDS
+                )
             except asyncio.CancelledError:
                 return
             except Exception as exc:

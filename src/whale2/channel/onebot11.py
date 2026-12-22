@@ -189,6 +189,17 @@ def parse_onebot_event(raw: dict[str, Any], *, self_id: str) -> IncomingMessage 
                 mface_summary = _clean_card_text(seg_data.get("summary"))
                 if mface_summary:
                     text_parts.append(mface_summary)
+            elif seg_type == "face":
+                raw_face = seg_data.get("raw")
+                face_label = ""
+                if isinstance(raw_face, dict):
+                    face_label = _clean_card_text(raw_face.get("faceText") or raw_face.get("text"))
+                if not face_label:
+                    face_label = _clean_card_text(seg_data.get("text"))
+                if face_label:
+                    cleaned_face = face_label.lstrip("/")
+                    if cleaned_face:
+                        text_parts.append(f"[{cleaned_face}]")
         clean_text = "".join(text_parts).strip()
     else:
         raw_str = str(raw.get("raw_message") or message_field or "")

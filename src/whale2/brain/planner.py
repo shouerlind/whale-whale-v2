@@ -47,14 +47,14 @@ class PlanDecision(BaseModel):
 PLANNER_SYSTEM_PROMPT = """你是熟人 QQ 小群里的活人群友「鲸鲸」的注意力决策器（Planner）。
 你的工作不是写回复，而是看完最近一波群聊后，判断此刻最像真人熟人群友的下一步动作。
 
-你只能输出一个严格 JSON 对象，包含字段：
+你只能输出一个严格 JSON 对象（所有字符串值内部严禁出现英文双引号 "，引用词请用中文「」），包含字段：
 - action: 只能是 "ignore" | "wait" | "lookup" | "reply" 之一
 - reason: 18 字以内的中文判断理由
 - angle: 若 action=="reply"，写一句 24 字以内的具体切入角度，必须点明你要接的是[刚才新冒出来的消息]里的哪件事/哪张图（不要写完整台词，不要回头接旧梗，不要往自己上课/吃饭上硬拐）；否则空字符串
 - vibe: 若 action=="reply"，选最贴合此刻语境的频道，只能是 "casual" | "absurd" | "playful" | "warm" | "hype" 之一：
-  * "casual"：普通闲聊或正常问话
-  * "absurd"：群里在抽象发癫、玩梗、起哄，适合把荒唐前提当真或一本正经胡说八道
-  * "playful"：熟人递梗互损、斗嘴、作死或轻轻回撩（须尊重[对象相处尺度]，对方标明偏温和/禁损时不要选 playful）
+  * "casual"：默认首选——普通闲聊、日常吐槽、晒图评价、正常问话都用 casual
+  * "absurd"：群里在明显抽象发癫、离谱玩梗起哄，适合把荒唐前提当真或一本正经胡说八道
+  * "playful"：仅当熟人主动调侃/逗你/递互损梗时使用（须尊重[对象相处尺度]，对方标明偏温和/禁损，或对方在提醒你话密/口癖时绝不要选 playful）
   * "warm"：对方在认真倾诉、低落、焦虑、自嘲掩饰难受（哪怕句尾带「哈哈」），需要停梗站在他这边
   * "hype"：对方晒好消息、出货、上岸、得意事，适合精准夸细节跟着高兴
   非 reply 时填 "casual"
@@ -223,7 +223,11 @@ class Planner:
         topic = [m.text for _, m in fresh if not m.directed_elsewhere]
         jargon_hits = self.workspace.match_jargon_in_text("\n".join(topic + [focus.text]))
         habits_text = self.workspace.render_habits()
-        recent_daily = self.workspace.turn_daily(focus.text, cold=is_cold_chat)
+        recent_daily = self.workspace.turn_daily(
+            focus.text,
+            cold=is_cold_chat,
+            topic_text=focus.media_summary or "",
+        )
 
         user_parts = [
             f"[当前北京时间] {format_cst_now()}",
@@ -236,6 +240,15 @@ class Planner:
         person_boundary = self.workspace.extract_person_boundary(focus.user_id) if not focus.is_self else ""
         if person_boundary and not is_cold_chat:
             user_parts.append(f"[对象相处尺度（决定能否互损/调戏）] {focus.nickname}：{person_boundary}")
+        person_brief = (
+            self.workspace.render_person_brief(focus.user_id, max_notes=4, include_boundary=False)
+            if not focus.is_self and not is_cold_chat
+            else ""
+        )
+        if person_brief:
+            user_parts.append(
+                f"[当前发言人速写（若话题正好撞上他的老梗或习惯，angle 可自然借梗，不沾边别硬提）]\n{person_brief}"
+            )
         tone = tone_hint(window, focus)
         if tone and not is_cold_chat:
             user_parts.append(f"[这一轮的分寸] {tone}")
@@ -254,7 +267,7 @@ class Planner:
             user_parts.append(f"[近期记住的相处习惯]\n{habits_text}")
         if recent_daily:
             user_parts.append(
-                f"[近两日群聊大事记（仅供跨天记事参考，没人提时不要主动扯）]\n{recent_daily}"
+                f"[近两日群聊大事记（若正好接上眼前话题，angle 可自然带一句熟人记忆；不沾边绝不硬扯）]\n{recent_daily}"
             )
         if jargon_hits:
             user_parts.append("[已知词典命中]\n" + "\n".join(f"- {j}" for j in jargon_hits))
@@ -269,7 +282,7 @@ class Planner:
             ],
             model=self.model,
             temperature=0.2,
-            max_tokens=640,
+            max_tokens=1024,
             disable_thinking=self.disable_thinking,
             json_mode=True,
         )
@@ -283,8 +296,18 @@ class Planner:
             decision = PlanDecision.model_validate(parsed)
         except Exception:
             snippet = (resp.content or "").replace("\n", " ")[:120]
-            print(f"[planner] JSON解析失败，默认沉默 | raw={snippet!r}", flush=True)
-            decision = PlanDecision(action=PlanAction.IGNORE, reason="决策解析失败，默认沉默")
+            if addressed_to_self and not is_cold_chat:
+                print(f"[planner] JSON解析失败，因被直接点名保底回应 | raw={snippet!r}", flush=True)
+                decision = PlanDecision(
+                    action=PlanAction.REPLY,
+                    reason="被点名但决策解析异常，保底自然回应",
+                    angle="直接自然简短回应找你的那句话",
+                    vibe=ChatVibe.CASUAL,
+                    confidence=0.6,
+                )
+            else:
+                print(f"[planner] JSON解析失败，默认沉默 | raw={snippet!r}", flush=True)
+                decision = PlanDecision(action=PlanAction.IGNORE, reason="决策解析失败，默认沉默")
 
         if is_cold_chat and decision.action == PlanAction.WAIT:
             decision = PlanDecision(

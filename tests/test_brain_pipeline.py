@@ -844,3 +844,112 @@ async def test_openai_compat_client_populates_finish_reason() -> None:
     assert resp.content == '{"ok": true}'
     assert resp.finish_reason == "length"
     assert resp.usage["completion_tokens"] == 4096
+
+
+def test_extract_json_object_repairs_unescaped_quotes_and_truncated_key() -> None:
+    from whale2.llm import extract_json_object
+
+    # 1. 字符串内含未转义英文双引号 + 末尾截断在键名一半
+    raw_a = (
+        '{"action":"reply","reason":"同一话题拆台梗刚好能接",'
+        '"angle":"接#25的梗：冷回"没打钱"正好打脸#23","vibe":"absurd","lookup_query":"","pr'
+    )
+    parsed_a = extract_json_object(raw_a)
+    assert parsed_a["action"] == "reply"
+    assert "没打钱" in parsed_a["angle"]
+    assert parsed_a["vibe"] == "absurd"
+
+    # 2. 直接被 @ 时截断在键名一半，仍应完整保留 action / reply_to_index
+    raw_b = (
+        '{"action":"reply","reason":"被@接梗","angle":"接对方那句\\"你也\\"","vibe":"playful",'
+        '"reply_to_index":25,"loo'
+    )
+    parsed_b = extract_json_object(raw_b)
+    assert parsed_b["action"] == "reply"
+    assert parsed_b["reply_to_index"] == 25
+
+
+async def test_planner_addressed_parse_failure_falls_back_to_reply(tmp_path: Path) -> None:
+    ws = MemoryWorkspace(tmp_path)
+    fake_llm = FakeLLM(["完全不是JSON的乱码", "同样不是JSON"])
+    planner = Planner(fake_llm, ws, model="fast")
+    msgs = [ChatMessage("m1", 1000, "u1", "阿哲", "@鲸鲸 你也来一个", False, addressed_to_self=True)]
+
+    dec_addressed, _ = await planner.decide(msgs, addressed_to_self=True)
+    assert dec_addressed.action == PlanAction.REPLY
+
+    dec_unaddressed, _ = await planner.decide(
+        [ChatMessage("m2", 2000, "u1", "阿哲", "随便聊聊", False)],
+        addressed_to_self=False,
+    )
+    assert dec_unaddressed.action == PlanAction.IGNORE
+
+
+async def test_sleep_consolidator_auto_splits_failed_large_batch(tmp_path: Path) -> None:
+    ws = MemoryWorkspace(tmp_path)
+    life = LifeController(tmp_path / "life_state.json")
+
+    class _SizeSensitiveLLM:
+        def __init__(self) -> None:
+            self.seen_msg_counts: list[int] = []
+
+        async def chat(
+            self,
+            messages: list[dict[str, str]],
+            *,
+            model: str | None = None,
+            temperature: float = 0.7,
+            max_tokens: int = 256,
+            disable_thinking: bool = True,
+            json_mode: bool = False,
+        ) -> LLMResponse:
+            user_prompt = messages[-1]["content"]
+            line_count = sum(1 for ln in user_prompt.splitlines() if ln.startswith("[u"))
+            self.seen_msg_counts.append(line_count)
+            if line_count > 12:
+                raise RuntimeError("502 Bad Gateway on oversized batch")
+            return LLMResponse(
+                content=json.dumps(
+                    {
+                        "new_jargon": [],
+                        "people_updates": [],
+                        "daily_highlights": [f"整理了 {line_count} 条群聊"],
+                        "habits_updates": [],
+                        "style_examples": [],
+                    },
+                    ensure_ascii=False,
+                ),
+                latency_ms=20,
+                model=model or "sleep",
+                usage={"completion_tokens": 60},
+                finish_reason="stop",
+            )
+
+    llm = _SizeSensitiveLLM()
+    sleeper = SleepConsolidator(llm, ws, life, model="sleep", parse_retries=0)
+    msgs = [
+        ChatMessage(f"m{i}", 1_700_000_000_000 + i * 1000, f"u{i % 3}", f"群友{i % 3}", f"测试消息 {i}", False)
+        for i in range(1, 25)
+    ]
+    report = await sleeper.consolidate(msgs, day_label="2026-12-22", batch_size=24, min_split_batch=10)
+    assert report.failed_batches == 0
+    assert report.processed_count == 24
+    assert llm.seen_msg_counts == [24, 12, 12]
+
+
+def test_sanitize_reply_and_too_chatty_vibe_downgrade() -> None:
+    from whale2.brain.conversation import ChatVibe, resolve_effective_vibe, tone_hint
+    from whale2.runtime.context import is_feedback_signal
+
+    assert sanitize_reply("@UserA 你这存图品味太抽象了") == "你这存图品味太抽象了"
+    assert sanitize_reply("我摊牌了——我就直说吧") == "我摊牌了，我就直说吧"
+
+    target = ChatMessage("m1", 2000, "u1", "阿哲", "@鲸鲸 话密了哦", False, addressed_to_self=True)
+    vibe, directive = resolve_effective_vibe(ChatVibe.PLAYFUL, [target], target)
+    assert vibe == ChatVibe.CASUAL
+    assert "认怂" in directive
+    assert "话密" in tone_hint([target], target)
+
+    assert is_feedback_signal("话密了哦", addressed_to_self=True) is True
+    assert is_feedback_signal("你怎么成反驳型人格了", addressed_to_self=True) is True
+    assert is_feedback_signal("别™寻思了", addressed_to_self=False, seconds_since_last_self=15.0) is True

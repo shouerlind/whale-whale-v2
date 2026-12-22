@@ -87,8 +87,22 @@ def _repair_json_newlines_and_delimiters(text: str) -> str:
                 out.append(ch)
                 escaped = True
             elif ch == '"':
-                out.append(ch)
-                in_str = False
+                # 若引号后紧跟的不是合法 JSON 分隔符（, } ] : 换行/回车），说明是字符串值内误写了未转义英文双引号
+                k = i + 1
+                while k < n and text[k] in (" ", "\t"):
+                    k += 1
+                is_inner_quote = False
+                if k < n:
+                    nxt = text[k]
+                    if nxt not in (",", "}", "]", ":", "\n", "\r", '"'):
+                        is_inner_quote = True
+                    elif nxt == '"' and k + 1 < n and text[k + 1] in (",", "}", "]", "\n", "\r"):
+                        is_inner_quote = True
+                if is_inner_quote:
+                    out.append('\\"')
+                else:
+                    out.append(ch)
+                    in_str = False
             elif ch in ("\n", "\r"):
                 # 模型偶尔在字符串值里直接换行（Unterminated string），转为合法空格
                 if ch == "\r" and i + 1 < n and text[i + 1] == "\n":
@@ -148,7 +162,11 @@ def _repair_json_newlines_and_delimiters(text: str) -> str:
 
     repaired = "".join(out)
     if stack:
-        # 截断在末尾时清理残尾逗号/冒号并按栈逆序闭合
+        # 截断在末尾时：
+        # - 若截断在未写完的键名一半（如 `,"loo` -> `,"loo"`，尚未出现冒号），剥离该残键后闭合；
+        # - 若已出现冒号但缺值（如 `"people_updates":`），不静默吞掉字段，保留为解析失败触发重试。
+        if in_str and stack[-1] == "}":
+            repaired = re.sub(r',\s*"[^"]*"\s*$', "", repaired)
         repaired = re.sub(r"[,:\s]+$", "", repaired)
         repaired += "".join(reversed(stack))
     return repaired

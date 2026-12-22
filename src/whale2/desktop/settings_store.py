@@ -21,6 +21,7 @@ _MAX_UPLOAD_BYTES = 8 * 1024 * 1024
 _PUBLIC_FIELDS: tuple[tuple[str, str, str], ...] = (
     ("llm_base_url", "WHALE2_LLM_BASE_URL", "str"),
     ("fast_model", "WHALE2_FAST_MODEL", "str"),
+    ("reply_model", "WHALE2_REPLY_MODEL", "str"),
     ("sleep_model", "WHALE2_SLEEP_MODEL", "str"),
     ("vision_model", "WHALE2_VISION_MODEL", "str"),
     ("fast_disable_thinking", "WHALE2_FAST_DISABLE_THINKING", "bool"),

@@ -15,6 +15,18 @@ _DAILY_FILE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\.md$")
 _PENDING_HABIT_LINE_RE = re.compile(r"^\s*-\s+(?:\[([a-zA-Z0-9_\-]+)\]\s+)?(.+)$")
 _HABIT_ID_NUM_RE = re.compile(r"^h(\d+)$", re.IGNORECASE)
 _HABIT_NORM_RE = re.compile(r"[\s，。、；：！？\"'“”‘’（）()→\->]+")
+_DAILY_RECALL_CUE_RE = re.compile(r"昨天|昨晚|昨儿|前天|上次|之前|前几天|记得|还记|当时|刚才说|那天|后来呢")
+_DAILY_ASCII_TERM_RE = re.compile(r"[a-z][a-z0-9_.-]{2,20}", re.IGNORECASE)
+_DAILY_STOP_TOKENS = frozenset({
+    "这个", "那个", "什么", "怎么", "还是", "就是", "可以", "没有", "不是", "觉得",
+    "感觉", "真的", "哈哈", "一下", "一个", "我们", "你们", "他们", "今天", "明天",
+    "现在", "已经", "应该", "可能", "好像", "时候", "东西", "问题", "知道", "意思",
+    "表情", "图片", "媒体", "合并", "转发", "链接", "群友", "大家", "自己", "因为",
+    "所以", "但是", "如果", "而且", "比较", "有点", "这里", "那里", "这样", "那样",
+    "这么", "那么", "是不是", "有没有", "为什么", "鲸鲸", "回复",
+    "http", "https", "www", "com", "png", "jpg", "gif", "webp", "the", "and", "for",
+    "api", "bot", "url", "app", "web", "exe", "pdf", "pro", "max", "flash",
+})
 
 
 @dataclass(frozen=True)
@@ -243,6 +255,71 @@ class MemoryWorkspace:
             if len(cards) >= max_people:
                 break
         return "\n\n".join(cards)
+
+    def render_person_brief(
+        self,
+        user_id: str,
+        *,
+        max_notes: int = 4,
+        include_boundary: bool = True,
+    ) -> str:
+        """提取单人精简卡片（标题 + 可选相处尺度 + 前 N 条特征），供 Planner 与背景群友轻量复用。"""
+        if not user_id:
+            return ""
+        card = self.read_person(user_id)
+        if not card:
+            return ""
+        header = ""
+        boundary_line = ""
+        notes: list[str] = []
+        for raw_line in card.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.startswith("#") and not header:
+                header = line
+                continue
+            if not line.startswith("-"):
+                continue
+            body = line.lstrip("-•* ").strip()
+            if body.startswith(("相处尺度：", "相处尺度:", "互动尺度：", "互动尺度:")):
+                if include_boundary and not boundary_line:
+                    boundary_line = f"- {body}"
+                continue
+            if len(notes) < max_notes:
+                notes.append(f"- {body}")
+        out = [p for p in (header, boundary_line, *notes) if p]
+        return "\n".join(out)
+
+    def render_people_for_turn(
+        self,
+        focus_uid: str,
+        active_uids: Iterable[str],
+        *,
+        max_others: int = 3,
+    ) -> str:
+        """突出当前搭话主角的完整印象卡，其余在场群友压成简卡，避免 40 条杂事淹没焦点。"""
+        blocks: list[str] = []
+        focus_card = self.read_person(focus_uid) if focus_uid else ""
+        if focus_card:
+            blocks.append(
+                "[当前搭话对象印象（若眼前话题正好撞上他的习惯或老梗，可顺嘴轻轻带一句熟人梗，不沾边绝不硬背简历）]\n"
+                + focus_card
+            )
+        others: list[str] = []
+        seen: set[str] = {focus_uid} if focus_uid else set()
+        for uid in active_uids:
+            if not uid or uid in seen:
+                continue
+            seen.add(uid)
+            brief = self.render_person_brief(uid, max_notes=3, include_boundary=False)
+            if brief:
+                others.append(brief)
+            if len(others) >= max_others:
+                break
+        if others:
+            blocks.append("[同场其他群友简卡（仅作背景参考）]\n" + "\n\n".join(others))
+        return "\n\n".join(blocks)
 
     # ---- Horon 风格「记录与自省分离」：原始反馈日志 + 离线沉淀习惯卡 ----
 
@@ -535,13 +612,25 @@ class MemoryWorkspace:
         files.sort(key=lambda p: p.name, reverse=True)
         return files[: max(0, max_days)]
 
-    def turn_daily(self, text: str, *, cold: bool) -> str:
-        """翻旧账才取相关摘要，普通接话不让昨天的热点反复抢话题。"""
+    def turn_daily(self, text: str, *, cold: bool, topic_text: str = "") -> str:
+        """
+        跨天大事记按需召回：
+        1. 冷场破冰：返回近 2 天精简大事记；
+        2. 明确带时间/回忆词（昨天/上次/记得等）：检索近 7 天，泛问无词命中时兜底近 2 天；
+        3. 普通接话：即使不带时间词，也用当前话题对近 3 天大事记做高置信度匹配（仅真撞上连续剧才注入 1-2 条）。
+        """
         if cold:
             return self.render_recent_daily(days=2, max_items_per_day=3)
-        if not re.search(r"昨天|昨晚|昨儿|前天|上次|之前|前几天|记得|还记|当时|刚才说|那天|后来呢", text):
+        query = "\n".join(part for part in (text or "", topic_text or "") if part.strip()).strip()
+        if not query:
             return ""
-        return "\n".join(self.search_daily(text, max_days=2, max_hits=3))
+        if _DAILY_RECALL_CUE_RE.search(text or ""):
+            hits = self.search_daily(query, max_days=7, max_hits=3, min_score=2)
+            if hits:
+                return "\n".join(hits)
+            return self.render_recent_daily(days=2, max_items_per_day=3)
+        hits = self.search_daily(query, max_days=3, max_hits=2, min_score=6)
+        return "\n".join(hits)
 
     def render_recent_daily(
         self,
@@ -569,14 +658,23 @@ class MemoryWorkspace:
         *,
         max_days: int = 14,
         max_hits: int = 4,
+        min_score: int = 1,
     ) -> list[str]:
-        """在最近两周的 DAILY 大事记里按关键词/中文双字切分快速检索跨天记忆。"""
-        q = (query or "").strip().lower()
+        """在最近两周的 DAILY 大事记里按专有名词与去停用词中文双字切分快速检索跨天记忆。"""
+        q = re.sub(r"https?://\S+", " ", (query or "").strip().lower())
+        q = re.sub(r"\[回复[^\]]{1,24}\]", " ", q)
+        q = re.sub(r"@\S{1,24}", " ", q).strip()
         if not q:
             return []
         from whale2.memory.store import tokenize_for_fts
 
-        q_tokens = set(tokenize_for_fts(q, max_tokens=24).split())
+        raw_q_tokens = set(tokenize_for_fts(q, max_tokens=32).split())
+        q_tokens = {t for t in raw_q_tokens if len(t) >= 2 and t not in _DAILY_STOP_TOKENS}
+        ascii_terms = {
+            m.group(0).lower()
+            for m in _DAILY_ASCII_TERM_RE.finditer(q)
+            if m.group(0).lower() not in _DAILY_STOP_TOKENS
+        }
         scored: list[tuple[int, str, str]] = []
         for path in self._recent_daily_files(max_days=max_days):
             day_label = path.stem
@@ -588,14 +686,20 @@ class MemoryWorkspace:
                     continue
                 lowered = item.lower()
                 score = 0
-                if _jargon_key_matches(q, lowered) if q.isascii() else (q in lowered):
+                if len(q) <= 16 and (_jargon_key_matches(q, lowered) if q.isascii() else (q in lowered)):
                     score += 10
+                if ascii_terms:
+                    matched_ascii = sum(1 for term in ascii_terms if _jargon_key_matches(term, lowered))
+                    score += matched_ascii * 6
                 if q_tokens:
-                    item_tokens = set(tokenize_for_fts(lowered, max_tokens=64).split())
+                    item_tokens = {
+                        t for t in tokenize_for_fts(lowered, max_tokens=64).split()
+                        if len(t) >= 2 and t not in _DAILY_STOP_TOKENS
+                    }
                     overlap = len(q_tokens & item_tokens)
                     if overlap >= 2 or (len(q_tokens) == 1 and overlap == 1):
                         score += overlap * 2
-                if score > 0:
+                if score >= min_score:
                     scored.append((score, day_label, f"[{day_label}] {item}"))
         scored.sort(key=lambda row: (row[0], row[1]), reverse=True)
         return [row[2] for row in scored[:max_hits]]

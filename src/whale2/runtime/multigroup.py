@@ -99,7 +99,7 @@ def _build_single_group_runtime(
             Replyer(
                 llm,
                 workspace,
-                model=group_settings.fast_model,
+                model=group_settings.effective_reply_model,
                 disable_thinking=group_settings.fast_disable_thinking,
             ),
             lookup,

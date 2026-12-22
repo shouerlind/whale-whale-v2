@@ -96,8 +96,9 @@ class SingleHopBrain:
             return AgentTurnResult(PlanDecision(reason=reason), blocked_by_fuse="quiet")
         cutoff = history_cutoff(window, before_ts_ms)
         chat_lines = format_partitioned_chat(window)
-        active_uids = [m.user_id for m in [focus, *reversed(window)] if not m.is_self]
-        people_cards = self.workspace.render_active_people(active_uids, max_people=5)
+        active_uids = [m.user_id for m in reversed(window) if not m.is_self]
+        focus_uid = focus.user_id if not focus.is_self else ""
+        people_cards = self.workspace.render_people_for_turn(focus_uid, active_uids, max_others=3)
         focus_boundary = self.workspace.extract_person_boundary(focus.user_id) if not focus.is_self else ""
         baseline_vibe, baseline_directive = resolve_effective_vibe(
             ChatVibe.CASUAL, window, focus, person_boundary=focus_boundary, cold=is_cold_chat
@@ -121,7 +122,11 @@ class SingleHopBrain:
             )
         )
         habits = self.workspace.render_habits()
-        recent_daily = self.workspace.turn_daily(focus.text, cold=is_cold_chat)
+        recent_daily = self.workspace.turn_daily(
+            focus.text,
+            cold=is_cold_chat,
+            topic_text=focus.media_summary or "",
+        )
         life_hint = self.life.pull_context_if_asked(
             focus.text,
             addressed_to_self=addressed_to_self,
@@ -145,7 +150,7 @@ class SingleHopBrain:
             if is_cold_chat:
                 parts.append("[冷场主动冒泡机会] 群里安静了一阵，可以自然抛个轻松话头或分享一句近况，不要选 wait。")
             if people_cards:
-                parts.append(f"[在场群友印象]\n{people_cards}")
+                parts.append(people_cards)
             if not is_cold_chat and (focus_boundary or baseline_vibe != ChatVibe.CASUAL):
                 parts.append(f"[本轮频道与相处尺度]\n{baseline_directive}")
             if style_examples:

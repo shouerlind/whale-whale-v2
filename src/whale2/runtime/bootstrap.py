@@ -94,7 +94,7 @@ def build_runtime(
             Replyer(
                 llm,
                 workspace,
-                model=settings.fast_model,
+                model=settings.effective_reply_model,
                 disable_thinking=settings.fast_disable_thinking,
             ),
             lookup,

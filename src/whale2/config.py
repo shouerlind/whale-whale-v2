@@ -30,6 +30,7 @@ class Settings(BaseSettings):
     llm_base_url: str = "http://127.0.0.1:3425/v1"
     llm_api_key: str = ""
     fast_model: str = "deepseek-chat"
+    reply_model: str = ""  # 可选：群聊表达器（Replyer）独立模型，留空则沿用 fast_model
     sleep_model: str = "deepseek-chat"
     vision_model: str = "deepseek-chat"
     fast_disable_thinking: bool = True
@@ -107,6 +108,11 @@ class Settings(BaseSettings):
     magpie_exe_path: str = ""
     llbot_exe_path: str = ""
     llbot_webui_url: str = "http://127.0.0.1:3081"
+
+    @property
+    def effective_reply_model(self) -> str:
+        """群聊表达器实际使用的模型：配置了 reply_model 用它，否则沿用 fast_model。"""
+        return self.reply_model.strip() or self.fast_model
 
     @property
     def extra_group_id_list(self) -> list[str]:

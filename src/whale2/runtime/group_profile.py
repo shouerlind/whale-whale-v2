@@ -16,6 +16,7 @@ GROUP_PROFILE_FILENAME = "group_profile.json"
 # (字段名, 类型, 是否映射到 Settings)
 GROUP_PROFILE_SCHEMA: tuple[tuple[str, str, bool], ...] = (
     ("alias", "str", False),
+    ("reply_model", "str", True),
     ("shadow_mode", "bool", True),
     ("min_gap_seconds", "float", True),
     ("max_replies_per_hour", "int", True),
@@ -165,6 +166,8 @@ def _coerce_value(name: str, raw: Any, kind: str) -> Any:
         raise ValueError(f"群配置项 {name} 不允许包含换行符")
     if name == "alias":
         return text[:32] if text else None
+    if name == "reply_model":
+        return text[:120] if text else None
     return text
 
 

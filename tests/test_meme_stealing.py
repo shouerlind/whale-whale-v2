@@ -256,3 +256,60 @@ def test_sticker_picker_blocks_instant_echo_back_until_cooled_down(tmp_path: Pat
         )
         == saved
     )
+
+
+def test_sticker_filter_rejects_repo_wallpaper_cat_photo_and_avoids_explanatory_quote_tags(
+    tmp_path: Path,
+) -> None:
+    from whale2.channel.onebot11 import parse_onebot_event
+    from whale2.tools.vision import is_vision_refusal
+
+    picker = StickerPicker(tmp_path / "STICKERS", cooldown_seconds=0.0, probability=1.0)
+    for idx, summary in enumerate(
+        (
+            "GitHub“demo-arena”AI对抗仓库配呆萌橘猫头像，反差感拉满。",
+            "樱花河畔长椅上的Q版橘发女孩低头看书接花瓣，配字“春在书页间”，清冷悠闲。",
+            "粉色 Kitty 床单上，一只像小猫的奶猫正横躺着沉睡，软萌又好笑。",
+        ),
+        start=1,
+    ):
+        assert (
+            picker.collect_meme(
+                _png_bytes(220, 220, (20 * idx, 40, 60)),
+                mime="image/png",
+                sha256_hex=f"nonmeme{idx:08d}",
+                summary=summary,
+            )
+            is None
+        )
+
+    # 仅抽取配文引号词，不把「谐音“饺子”」这类解释词抽成斗图标签
+    tags, _, _ = extract_meme_metadata(
+        "动漫角色端盘卖萌，配文“冬至要吃脚子哦～”，谐音“饺子”玩出恶趣味笑点。"
+    )
+    assert "冬至要吃脚子哦～" in tags
+    assert "饺子" not in tags
+
+    # 视觉敏感词拒答拦截
+    assert is_vision_refusal("抱歉，系统检测到您当前输入的信息存在敏感内容，我无法响应您的请求。") is True
+    assert is_vision_refusal("熊猫头配文已老实") is False
+
+    # OneBot face 段保留可读表情名
+    inc = parse_onebot_event(
+        {
+            "post_type": "message",
+            "message_type": "group",
+            "group_id": 100,
+            "user_id": 200,
+            "message_id": 300,
+            "time": 1700000000,
+            "sender": {"nickname": "阿哲"},
+            "message": [
+                {"type": "face", "data": {"id": "277", "raw": {"faceText": "/汪汪"}}},
+                {"type": "text", "data": {"text": "笑死"}},
+            ],
+        },
+        self_id="999",
+    )
+    assert inc is not None
+    assert "[汪汪]" in inc.text and "笑死" in inc.text

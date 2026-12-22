@@ -315,3 +315,58 @@ async def test_runtime_auto_snapshots_before_sleep_and_alerts_owner_on_failures(
     ]
     assert len(cookie_alerts) == 1
     l0.close()
+
+
+async def test_health_probe_recheck_absorbs_transient_offline_flap(tmp_path: Path) -> None:
+    class _FlappingChannel:
+        is_connected = True
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def events(self) -> AsyncIterator[IncomingMessage]:
+            if False:
+                yield  # pragma: no cover
+
+        async def get_online_status(self, *, timeout: float = 4.0) -> tuple[bool | None, str | None]:
+            self.calls += 1
+            if self.calls == 1:
+                return False, "QQ 已离线（OneBot get_status online=false）"
+            return True, None
+
+        async def send_group_message(self, group_id: str, text: str, reply_to: str | None = None):
+            return "m1"
+
+        async def send_private_message(self, user_id: str, text: str):
+            return "pm1"
+
+        async def send_group_image(self, group_id: str, image_path: Path):
+            return "img1"
+
+        async def send_group_voice(self, group_id: str, audio_path: Path):
+            return "v1"
+
+        async def close(self) -> None:
+            pass
+
+    class _NoopBrain:
+        async def process_turn(self, window, *, addressed_to_self, is_cold_chat=False, before_ts_ms=None):
+            return AgentTurnResult(decision=PlanDecision(action=PlanAction.IGNORE, reason="ok"))
+
+    l0 = L0Store(":memory:")
+    settings = Settings(
+        _env_file=None,
+        shadow_mode=True,
+        shadow_log_path=tmp_path / "shadow.jsonl",
+        vision_enabled=False,
+    )
+    ch = _FlappingChannel()
+    rt = WhaleRuntime(settings, ch, _NoopBrain(), l0)  # type: ignore[arg-type]
+    rt.health.record_qq_online_status(online=True)
+
+    result = await rt.scheduler.probe_onebot_health_once(recheck_delay=0.01)
+    assert result is True
+    assert ch.calls == 2
+    assert rt.health.qq_online is True
+    assert rt.health.qq_offline_since is None
+    l0.close()

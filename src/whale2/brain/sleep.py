@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -48,7 +49,8 @@ SLEEP_SYSTEM_PROMPT = """你是鲸鲸的睡眠期离线记忆整理代理（Slee
 3. 习惯自省（Feedback / Self-Interaction → Pending Habits）：优先从[群友原始反馈记录]提炼；即使没有原始反馈记录，若[本批群聊原话]里出现群友明确纠正、打假、教导或吐槽 `[self]` 发言的真实互动（如指出鲸鲸瞎编、记错事实、复读、插话突兀），也可对照[已有生效相处习惯]和[当前待审习惯]，提炼 0–1 条尚未出现过的新建议写入 habits_updates；写清「遇到什么情境 → 具体怎么做」（如「被问用什么语音合成 → 不确定的技术细节别瞎编，直接说不太清楚」），绝不写「严禁/必须/下次注意」式空洞口号。没有明确纠偏/教导证据时返回 []，切勿硬凑。
 4. 防回环（Anti Recall-loop）：绝对不要把机器人自己念叨的生活琐事（如上课、食堂吃饭、烫嘴）写进长期记忆或大事记。
 5. 重点看明确引用后别人怎么接、当事人是否跟着玩。有明确证据时在 rapport 写清此人的相处尺度（比如「能随便互损回撩」「偏好温和别怼」「提某事时别开玩笑」），不因一次自嘲给人乱贴标签；没有新证据时 rapport 留空，系统会自动保留旧卡里的相处尺度。style_examples 只挑本批里群友接得特别地道、好笑或走心的 0–2 组真人原话对（必须原样摘自真人，没有亮点就返回 []）。
-6. JSON 格式铁律：所有字符串值内部严禁出现英文双引号 "，需要引用请一律用中文「」引号。"""
+6. JSON 格式铁律：所有字符串值内部严禁出现英文双引号 "，需要引用请一律用中文「」引号。
+7. 严控单批输出体量：people_updates 最多保留本批最有实质新进展的 6 位群友，new_jargon 最多 3 条，daily_highlights 最多 3 条，确保整段 JSON 紧凑不超长截断。"""
 
 GROUP_REFRESH_SYSTEM_PROMPT = """你是鲸鲸的周期性群像整理代理。每隔较长时间（通常 2 周），你结合旧版 GROUP.md、近期群聊大事记、已确认黑话与本群活跃统计，温和增量更新这份群聊背景文档（GROUP.md）。
 
@@ -199,6 +201,7 @@ class SleepConsolidator:
         *,
         day_label: str | None = None,
         batch_size: int = 120,
+        min_split_batch: int = 10,
     ) -> SleepReport:
         report = SleepReport()
         clean_entries: list[tuple[int, ChatMessage]] = []
@@ -219,10 +222,13 @@ class SleepConsolidator:
         if not clean_entries and not pending_feedback:
             return report
 
-        batches = (
+        initial_batches = (
             [clean_entries[offset : offset + batch_size] for offset in range(0, len(clean_entries), batch_size)]
             if clean_entries
             else [[]]
+        )
+        queue: deque[tuple[list[tuple[int, ChatMessage]], bool]] = deque(
+            (b, idx == 0 and bool(pending_feedback)) for idx, b in enumerate(initial_batches)
         )
         feedback_consumed = False
         group_vibe = self.workspace.group_vibe
@@ -232,8 +238,10 @@ class SleepConsolidator:
             if self.peer_bot_names
             else ""
         )
+        min_split = max(1, int(min_split_batch))
 
-        for batch_idx, batch in enumerate(batches):
+        while queue:
+            batch, allow_feedback = queue.popleft()
             report.batches_run += 1
 
             speakers = {m.user_id: m.nickname for _, m in batch if not m.is_self}
@@ -252,7 +260,7 @@ class SleepConsolidator:
             if existing_cards:
                 user_parts.append(f"[本批活跃群友已有印象卡（请融合去重后输出）]\n{existing_cards}")
             batch_has_self = any(m.is_self for _, m in batch)
-            want_habit_review = (batch_idx == 0 and bool(pending_feedback)) or batch_has_self
+            want_habit_review = (allow_feedback and bool(pending_feedback)) or batch_has_self
             if want_habit_review:
                 if existing_habits:
                     user_parts.append(
@@ -264,7 +272,7 @@ class SleepConsolidator:
                         "[当前待审习惯 HABITS_PENDING.md（勿重复输出）]\n"
                         + "\n".join(f"- {item.rule}" for item in existing_pending_habits)
                     )
-            if batch_idx == 0 and pending_feedback:
+            if allow_feedback and pending_feedback:
                 user_parts.append(
                     "[今日群友原始反馈记录（请提炼新增「情境 → 做法」写入 habits_updates 待审）]\n"
                     + "\n".join(f"- {fb}" for fb in pending_feedback)
@@ -290,18 +298,19 @@ class SleepConsolidator:
                         prompt_messages,
                         model=self.model,
                         temperature=0.2,
-                        max_tokens=4096,
+                        max_tokens=8192,
                         disable_thinking=self.disable_thinking,
                         json_mode=False,
                     )
                 except Exception as exc:
-                    report.failed_batches += 1
                     print(f"  [sleep batch {report.batches_run} error] {exc!r}", flush=True)
                     data = None
                     break
                 report.latency_ms += resp.latency_ms
 
                 try:
+                    if getattr(resp, "finish_reason", "") == "length":
+                        raise ValueError("睡眠整理输出触达 max_tokens 截断")
                     data = extract_json_object(resp.content)
                     for field_name in ("people_updates", "new_jargon", "daily_highlights", "habits_updates", "style_examples"):
                         if not isinstance(data.get(field_name, []), list):
@@ -315,7 +324,6 @@ class SleepConsolidator:
                             flush=True,
                         )
                         continue
-                    report.failed_batches += 1
                     print(
                         f"  [sleep batch {report.batches_run} parse error] {exc!r} ({detail})",
                         flush=True,
@@ -324,7 +332,18 @@ class SleepConsolidator:
                     break
 
             if data is None:
-                # 只提交连续成功的前缀，下次从失败批次开始，保留人物卡的时间顺序。
+                # 批次偏大导致超时(502)或输出超长截断时，自动折半拆小重试，避免死卡在同一批
+                if len(batch) > min_split:
+                    mid = len(batch) // 2
+                    print(
+                        f"  [sleep batch {report.batches_run} split] 批次失败（{len(batch)} 条），自动折半为 {mid} + {len(batch) - mid} 条继续整理",
+                        flush=True,
+                    )
+                    queue.appendleft((batch[mid:], False))
+                    queue.appendleft((batch[:mid], allow_feedback))
+                    continue
+                # 已拆到最小批次仍失败：只提交连续成功的前缀，下次从失败批次开始，保留人物卡的时间顺序。
+                report.failed_batches += 1
                 break
 
             for item in data.get("new_jargon") or []:
@@ -438,7 +457,7 @@ class SleepConsolidator:
             if want_habit_review:
                 raw_habits = data.get("habits_updates") or []
                 if isinstance(raw_habits, list):
-                    from_feedback = batch_idx == 0 and bool(pending_feedback)
+                    from_feedback = allow_feedback and bool(pending_feedback)
                     default_evidence = (
                         "；".join(pending_feedback[-2:])
                         if from_feedback

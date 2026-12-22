@@ -368,6 +368,20 @@ def test_workspace_daily_digest_search_and_jargon_ascii_boundary(tmp_path: Path)
     hits = ws.search_daily("手搓输入法")
     assert hits and "[2026-11-30]" in hits[0] and "阿明" in hits[0]
 
+    # 话题隐式召回：即使没说「昨天/上次」，撞上近 3 天高相关主题也能召回；纯 @鲸鲸 或无关闲聊绝不误触发
+    assert "DeepSeek 娘表情包" in ws.turn_daily("最近 DeepSeek 又出新图了", cold=False)
+    assert ws.turn_daily("@鲸鲸", cold=False) == ""
+    assert ws.turn_daily("今天午饭真好吃呀", cold=False) == ""
+
+    # 人物卡聚焦渲染：主角完整卡置顶，同场其他人压成简卡
+    ws.write_person("u_focus", "# 阿明（u_focus）\n\n- 相处尺度：能互损\n- 手搓输入法达人\n- 喜欢磁轴键盘\n")
+    ws.write_person("u_other", "# 小白（u_other）\n\n- 相处尺度：温和\n- 爱玩炉石\n- 喜欢喝奶茶\n- 养了一只橘猫\n- 周末爬山\n")
+    focused = ws.render_people_for_turn("u_focus", ["u_focus", "u_other"])
+    assert "当前搭话对象印象" in focused and "手搓输入法达人" in focused
+    assert "同场其他群友简卡" in focused and "爱玩炉石" in focused and "周末爬山" not in focused
+    brief = ws.render_person_brief("u_focus", max_notes=2, include_boundary=False)
+    assert "手搓输入法达人" in brief and "相处尺度" not in brief
+
 
 def test_refresh_daily_events_idempotent_prunes_old_and_respects_isolation(tmp_path: Path) -> None:
     state_path = tmp_path / "life_state.json"

@@ -11,16 +11,22 @@ from whale2.memory.workspace import MemoryWorkspace
 
 # 兜底剥离舞台剧本式前缀，例如「（在上课，偷偷看一眼）」「(悄悄回)」
 _STAGE_PREFIX_RE = re.compile(r"^\s*[（(][^）)]{1,24}[）)]\s*")
-# 兜底剥离模型误吐的自身名字前缀
+# 兜底剥离模型误吐的自身名字前缀与句首假 @ 文本（QQ 纯文本 @ 不会真提醒，显得像人机）
 _SELF_PREFIX_RE = re.compile(r"^\s*(?:鲸鲸(?:\(我\))?\s*[：:]\s*)+")
+_FAKE_AT_PREFIX_RE = re.compile(r"^\s*@\S{1,20}\s+")
+_EM_DASH_RE = re.compile(r"\s*——+\s*")
 _ECHO_LEADING_SEP_CHARS = " \t\r\n，,。、；;：:！？!?~～—-…."
 
 
 def sanitize_reply(raw: str) -> str:
-    """极轻底线清洗：不改语风，只清除剧本括号前缀和多余引号。"""
+    """极轻底线清洗：不改语风，只清除剧本括号前缀、句首假 @、长破折号和多余引号。"""
     text = raw.strip()
     text = _SELF_PREFIX_RE.sub("", text)
     text = _STAGE_PREFIX_RE.sub("", text)
+    stripped_at = _FAKE_AT_PREFIX_RE.sub("", text)
+    if stripped_at != text and len(stripped_at.strip()) >= 4:
+        text = stripped_at.strip()
+    text = _EM_DASH_RE.sub("，", text).strip("， ")
     if len(text) >= 2 and text[0] in {'"', "“", "'"} and text[-1] in {'"', "”", "'"}:
         text = text[1:-1].strip()
     return text
@@ -129,21 +135,27 @@ class Replyer:
     ) -> tuple[str, int]:
         window = recent_messages[-25:]
         partitioned_chat = format_partitioned_chat(window)
+        focus_msg = target or window[-1]
+        focus_uid = focus_msg.user_id if not focus_msg.is_self else ""
         active_uids = [m.user_id for m in reversed(window) if not m.is_self]
-        if target is not None and not target.is_self:
-            active_uids.insert(0, target.user_id)
-        people_cards = self.workspace.render_active_people(active_uids, max_people=5)
+        people_cards = self.workspace.render_people_for_turn(
+            focus_uid, active_uids, max_others=3
+        )
         habits_text = self.workspace.render_habits()
-        recent_daily = self.workspace.turn_daily((target or window[-1]).text, cold=is_cold_chat)
+        recent_daily = self.workspace.turn_daily(
+            focus_msg.text,
+            cold=is_cold_chat,
+            topic_text=focus_msg.media_summary or "",
+        )
 
         user_parts: list[str] = [f"[当前北京时间] {format_cst_now()}"]
         if people_cards:
-            user_parts.append(f"[在场群友印象]\n{people_cards}")
+            user_parts.append(people_cards)
         if habits_text:
             user_parts.append(f"[近期记住的相处习惯（群友教过的偏好与分寸）]\n{habits_text}")
         if recent_daily:
             user_parts.append(
-                f"[近两日群聊大事记（仅供跨天记事参考，没人提时绝不生硬搬出来）]\n{recent_daily}"
+                f"[近两日群聊大事记（若正好撞上眼前话题，可顺嘴轻轻带一句熟人记忆；完全不沾边绝不硬搬）]\n{recent_daily}"
             )
         if social_context is None:
             hits = self.workspace.match_jargon_in_text(window[-1].text)
@@ -189,7 +201,7 @@ class Replyer:
             ],
             model=self.model,
             temperature=vibe_temperature(vibe),
-            max_tokens=140,
+            max_tokens=512,
             disable_thinking=self.disable_thinking,
             json_mode=False,
         )

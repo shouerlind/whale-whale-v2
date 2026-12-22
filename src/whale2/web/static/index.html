@@ -2561,14 +2561,18 @@
                       <input class="input" id="cfg_llm_api_key" type="password" autocomplete="new-password" placeholder="留空保持当前密钥不变" />
                     </div>
                     <div class="field">
-                      <label for="cfg_fast_model">热路径快模型</label>
+                      <label for="cfg_fast_model">热路径决策模型（Planner）</label>
                       <input class="input" id="cfg_fast_model" type="text" placeholder="deepseek-chat" />
+                    </div>
+                    <div class="field">
+                      <label for="cfg_reply_model">群聊表达模型（Replyer，留空沿用决策模型）</label>
+                      <input class="input" id="cfg_reply_model" type="text" placeholder="留空则沿用热路径决策模型" />
                     </div>
                     <div class="field">
                       <label for="cfg_sleep_model">睡眠整理模型</label>
                       <input class="input" id="cfg_sleep_model" type="text" placeholder="deepseek-chat" />
                     </div>
-                    <div class="field full">
+                    <div class="field">
                       <label for="cfg_vision_model">看图多模态模型</label>
                       <input class="input" id="cfg_vision_model" type="text" placeholder="deepseek-chat" />
                     </div>
@@ -4035,7 +4039,7 @@
 
     // ---- Tab 6: 设置中心 ----
     const SETTING_TEXT_IDS = [
-      "llm_base_url", "fast_model", "sleep_model", "vision_model",
+      "llm_base_url", "fast_model", "reply_model", "sleep_model", "vision_model",
       "self_id", "self_name", "owner_ids",
       "onebot_ws_url", "llbot_exe_path", "llbot_webui_url", "magpie_exe_path",
       "min_gap_seconds", "max_replies_per_hour", "proactive_silence_minutes",
