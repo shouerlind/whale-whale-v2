@@ -947,15 +947,67 @@ def test_sanitize_reply_and_too_chatty_vibe_downgrade() -> None:
     target = ChatMessage("m1", 2000, "u1", "阿哲", "@鲸鲸 话密了哦", False, addressed_to_self=True)
     vibe, directive = resolve_effective_vibe(ChatVibe.PLAYFUL, [target], target)
     assert vibe == ChatVibe.CASUAL
-    assert "认怂" in directive
-    assert "话密" in tone_hint([target], target)
+    assert "绝不顶嘴" in directive
+    assert "收声" in tone_hint([target], target)
 
-    # 打招呼、问事实或要求翻篇时，绝不放行 playful 互损频道
-    for text in ("@鲸鲸 Ciallo～(∠・ω< )⌒★", "@鲸鲸 这五毛能不能让他过去，不提了", "@鲸鲸 你到底认不认识鸽子"):
+    # 打招呼、求和或要求翻篇时，绝不放行 playful 互损频道
+    for text in ("@鲸鲸 Ciallo～(∠・ω< )⌒★", "@鲸鲸 我们和好吧", "@鲸鲸 这事翻篇吧，不提了"):
         msg = ChatMessage("m2", 3000, "u1", "阿哲", text, False, addressed_to_self=True)
         v2, _ = resolve_effective_vibe(ChatVibe.PLAYFUL, [msg], msg)
         assert v2 == ChatVibe.CASUAL
 
     assert is_feedback_signal("话密了哦", addressed_to_self=True) is True
     assert is_feedback_signal("你怎么成反驳型人格了", addressed_to_self=True) is True
-    assert is_feedback_signal("别™寻思了", addressed_to_self=False, seconds_since_last_self=15.0) is True
+    assert is_feedback_signal("这口癖真别说了", addressed_to_self=False, seconds_since_last_self=15.0) is True
+
+
+async def test_sleep_consolidator_filters_self_meta_banter_loop(tmp_path: Path) -> None:
+    ws = MemoryWorkspace(tmp_path)
+    ws.ensure_initialized()
+    life = LifeController(tmp_path / "life_state.json")
+    fake_llm = FakeLLM(
+        [
+            json.dumps(
+                {
+                    "new_jargon": [],
+                    "people_updates": [
+                        {
+                            "user_id": "u1",
+                            "nickname": "阿哲",
+                            "rapport": "爱开涮鲸鲸，被回嘴照样顺着玩",
+                            "merged_notes": [
+                                "扬言炖了鲸鲸",
+                                "吐槽鲸鲸是原生反驳型ai",
+                                "喜欢折腾磁轴键盘和前端框架",
+                            ],
+                        }
+                    ],
+                    "daily_highlights": [
+                        "群友起哄把鲸鲸拿去炖了",
+                        "阿哲分享了新的磁轴键盘试手感报告",
+                    ],
+                    "style_examples": [
+                        {
+                            "vibe": "playful",
+                            "trigger": "鲸鲸你又开始回嘴",
+                            "reply": "把鲸鲸回炉重造得了",
+                        }
+                    ],
+                    "habits_updates": [],
+                },
+                ensure_ascii=False,
+            )
+        ]
+    )
+    sleeper = SleepConsolidator(fake_llm, ws, life, model="sleep")
+    msgs = [
+        ChatMessage("m1", 1000, "u1", "阿哲", "刚换了磁轴键盘，顺便把鲸鲸回炉重造得了", False),
+    ]
+    report = await sleeper.consolidate(msgs, day_label="2026-12-23")
+    card = ws.read_person("u1")
+    assert "喜欢折腾磁轴键盘和前端框架" in card
+    assert "炖了鲸鲸" not in card
+    assert "反驳型" not in card
+    assert "开涮鲸鲸" not in card
+    assert report.daily_highlights == ["阿哲分享了新的磁轴键盘试手感报告"]
+    assert report.added_style_examples == 0

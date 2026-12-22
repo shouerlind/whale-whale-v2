@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+import time
+from collections import deque
 from enum import Enum
 from statistics import median_low
 
@@ -12,14 +14,10 @@ from whale2.tools.lookup import LookupService
 _STOP = re.compile(r"(?:^|[\s，,。！!]|鲸鲸)(?:先)?(?:别回(?:我)?了|别回复了|别接话了|闭嘴|安静点)[啊吧啦了\s。！!~～]*$")
 _SERIOUS = re.compile(r"别(?:再)?(?:闹|开玩笑|玩梗|调侃|笑我|拿我)|认真的|真难受|撑不住|好累|崩溃|失恋|失业|去世|住院|好想哭|心情不好|挂科了")
 _BANTER = re.compile(r"损我|骂我|来互怼|调戏|嘴一个|夸夸我|敢不敢|细狗|菜就多练|快叫|不服来|求虐")
-_TOO_CHATTY = re.compile(
-    r"话(?:太)?密|话(?:太)?多|刷屏了|少说(?:两|几)句|别老抢话|又开始寻思|别.{0,2}寻思|反驳型|"
-    r"不提了|别再?提了?|翻篇|让它过去|让他过去|幻觉很严重"
+_COOL_DOWN_CUE = re.compile(
+    r"话(?:太)?密|话(?:太)?多|刷屏了|少说(?:两|几)句|别老抢话|反驳型|不提了|别再?提|翻篇|和好|和解|别闹了"
 )
-_SOFT_CASUAL_CUE = re.compile(
-    r"(?:ciallo|早安|晚安|早上好|晚上好|哈喽|你好呀|在吗|认不认识|谁跟你说的|谁告诉你的|到底.*是谁)",
-    re.IGNORECASE,
-)
+_GREETING_CUE = re.compile(r"(?:ciallo|早安|晚安|早上好|晚上好|哈喽|你好呀|在吗)", re.IGNORECASE)
 _CELEBRATE = re.compile(r"上岸了|拿到offer|升职了|终于过|抽到了|夺冠了|出金了|考上了", re.IGNORECASE)
 _NO_ROAST_BOUNDARY = re.compile(r"别损|禁损|勿损|开不起玩笑|怕被怼|不爱互怼|偏好温柔|偏敏感|玻璃心")
 _GLOBAL_NO_JOKE = re.compile(r"(?:^|[，,；;。\s])别开玩笑")
@@ -201,13 +199,56 @@ def _same_speaker_recent_body(window: list[ChatMessage], target: ChatMessage) ->
     return " ".join(lines) if lines else target.text
 
 
+class VibeCooldown:
+    """
+    结构级互损冷却器（Vibe Hysteresis）：
+    互损/打趣（PLAYFUL）只应作为熟人聊天的点缀，绝不能连着多轮句句互损。
+    - 滑动窗口（默认 10 分钟）内最多允许 max_playful_in_window 次 PLAYFUL；
+    - 且绝不允许连续超过 max_consecutive_playful 轮 PLAYFUL；
+    - 触达上限后由代码层确定性将 PLAYFUL 降回 CASUAL，让聊天自然呼吸。
+    """
+
+    def __init__(
+        self,
+        *,
+        window_seconds: float = 600.0,
+        max_playful_in_window: int = 2,
+        max_consecutive_playful: int = 2,
+    ) -> None:
+        self.window_seconds = max(0.0, float(window_seconds))
+        self.max_playful_in_window = max(1, int(max_playful_in_window))
+        self.max_consecutive_playful = max(1, int(max_consecutive_playful))
+        self._history: deque[tuple[float, ChatVibe]] = deque(maxlen=12)
+
+    def _prune(self, now: float) -> None:
+        cutoff = now - self.window_seconds
+        while self._history and self._history[0][0] < cutoff:
+            self._history.popleft()
+
+    def should_cool_playful(self, now: float | None = None) -> bool:
+        cur = time.monotonic() if now is None else float(now)
+        self._prune(cur)
+        if not self._history:
+            return False
+        playful_count = sum(1 for _, v in self._history if v == ChatVibe.PLAYFUL)
+        if playful_count >= self.max_playful_in_window:
+            return True
+        tail = [v for _, v in list(self._history)[-self.max_consecutive_playful :]]
+        return len(tail) >= self.max_consecutive_playful and all(v == ChatVibe.PLAYFUL for v in tail)
+
+    def record(self, vibe: ChatVibe, now: float | None = None) -> None:
+        cur = time.monotonic() if now is None else float(now)
+        self._prune(cur)
+        self._history.append((cur, vibe))
+
+
 def tone_hint(window: list[ChatMessage], target: ChatMessage) -> str:
     # 同一人紧接着发的「哈哈」不能盖过上一句倾诉，其他人的起哄也不算本人邀请。
     body = _same_speaker_recent_body(window, target)
     if _SERIOUS.search(body):
         return _SUPPORT
-    if _TOO_CHATTY.search(target.text):
-        return "对方在提醒你话密、吐槽口癖或让你翻篇停梗。立刻收起嘴硬和旧梗，软乎乎认个怂或自然翻篇，绝不再提刚才那个梗。"
+    if _COOL_DOWN_CUE.search(target.text):
+        return "对方在提醒你收声、要求翻篇或主动求和。立刻收起嘴硬和旧梗，温和自然回应，绝不再提刚才那个梗。"
     if _CELEBRATE.search(body):
         return "跟着对方高兴，接住他最得意的那个细节。"
     if _BANTER.search(target.text):
@@ -222,31 +263,37 @@ def resolve_effective_vibe(
     *,
     person_boundary: str = "",
     cold: bool = False,
+    playful_cooled_down: bool = False,
 ) -> tuple[ChatVibe, str]:
     """
-    合并「模型语境判断」与「确定性安全底线 + 熟人尺度」：
+    合并「模型语境判断」与「确定性安全底线 + 熟人尺度 + 互损冷却状态机」：
     1. 同人近 60 秒命中明确倾诉/叫停信号 -> 强制切回 WARM（绝不在难过时发癫）；
-    2. 人物卡明确标明禁损/偏敏感 -> PLAYFUL 自动降级为 CASUAL；
-    3. 决策器未指定特殊频道时，允许明显庆祝/递梗信号做轻量补位。
+    2. 对方要求翻篇/求和/提醒话密，或纯打招呼 -> PLAYFUL 自动降级为 CASUAL；
+    3. 近期已连续互损达上限（playful_cooled_down）且非显式求损 -> 强制降回 CASUAL；
+    4. 人物卡明确标明禁损/偏敏感 -> PLAYFUL 自动降级为 CASUAL。
     """
     vibe = parse_vibe(planned_vibe)
     extra_notes: list[str] = []
 
     if not cold:
         body = _same_speaker_recent_body(window, target)
+        explicit_banter = bool(_BANTER.search(target.text))
         if _SERIOUS.search(body):
             vibe = ChatVibe.WARM
-        elif _TOO_CHATTY.search(target.text):
+        elif _COOL_DOWN_CUE.search(target.text):
             if vibe in (ChatVibe.PLAYFUL, ChatVibe.ABSURD):
                 vibe = ChatVibe.CASUAL
-            extra_notes.append("对方在提醒你收声或让你翻篇，乖乖认怂翻篇，绝不顶嘴也别再提刚才那个旧梗。")
-        elif vibe == ChatVibe.PLAYFUL and _SOFT_CASUAL_CUE.search(target.text) and not _BANTER.search(target.text):
+            extra_notes.append("对方在提醒收声、求和或要求翻篇，温和自然接住，绝不顶嘴也别再提旧梗。")
+        elif vibe == ChatVibe.PLAYFUL and _GREETING_CUE.search(target.text) and not explicit_banter:
             vibe = ChatVibe.CASUAL
-            extra_notes.append("对方是在打招呼或认真问事，温和自然回应，不用互损反怼。")
+            extra_notes.append("对方在打招呼，温和自然回应即可，不用互损反怼。")
+        elif vibe == ChatVibe.PLAYFUL and playful_cooled_down and not explicit_banter:
+            vibe = ChatVibe.CASUAL
+            extra_notes.append("近期已经打趣互损过几轮，本轮自动回到温和松弛的正常闲聊，见好就收。")
         elif vibe == ChatVibe.CASUAL:
             if _CELEBRATE.search(body):
                 vibe = ChatVibe.HYPE
-            elif _BANTER.search(target.text) and not boundary_forbids_roast(person_boundary):
+            elif explicit_banter and not boundary_forbids_roast(person_boundary):
                 vibe = ChatVibe.PLAYFUL
 
     if vibe == ChatVibe.PLAYFUL and boundary_forbids_roast(person_boundary):

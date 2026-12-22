@@ -315,3 +315,61 @@ async def test_sleep_consolidator_extracts_and_preserves_person_rapport(tmp_path
         assert "收起互损" in directive
     finally:
         l0.close()
+
+
+async def test_vibe_cooldown_caps_consecutive_playful_turns(tmp_path: Path) -> None:
+    ws, l0, life, lookup = _setup_workspace(tmp_path)
+    try:
+        playful_plan = json.dumps(
+            {
+                "action": "reply",
+                "reason": "想调侃一句",
+                "angle": "顺着打趣一下",
+                "vibe": "playful",
+                "confidence": 0.9,
+            },
+            ensure_ascii=False,
+        )
+        llm = _RecordingLLM(
+            [
+                playful_plan,
+                "第一句轻微打趣",
+                playful_plan,
+                "第二句轻微打趣",
+                playful_plan,
+                "第三句收回来自然聊",
+                playful_plan,
+                "被明确邀请互损时才放行",
+            ]
+        )
+        agent = WhaleAgent(
+            Planner(llm, ws, model="m"),
+            Replyer(llm, ws, model="m"),
+            lookup,
+            life,
+        )
+        # 连续两轮 playful 放行，第三轮即使 Planner 仍选 playful，也由 VibeCooldown 结构性降级为 casual
+        r1 = await agent.process_turn(
+            [ChatMessage("m1", 10_000, "u1", "阿哲", "今天键盘手感还不错", False)],
+            addressed_to_self=False,
+        )
+        r2 = await agent.process_turn(
+            [ChatMessage("m2", 20_000, "u1", "阿哲", "顺手又买了一套键帽", False)],
+            addressed_to_self=False,
+        )
+        r3 = await agent.process_turn(
+            [ChatMessage("m3", 30_000, "u1", "阿哲", "快递明天就能到啦", False)],
+            addressed_to_self=False,
+        )
+        assert r1.decision.vibe == ChatVibe.PLAYFUL
+        assert r2.decision.vibe == ChatVibe.PLAYFUL
+        assert r3.decision.vibe == ChatVibe.CASUAL
+
+        # 冷却期内，只有群友显式递话邀请互损才重新放行
+        r4 = await agent.process_turn(
+            [ChatMessage("m4", 40_000, "u1", "阿哲", "@鲸鲸 快来损我两句清醒一下", False, addressed_to_self=True)],
+            addressed_to_self=True,
+        )
+        assert r4.decision.vibe == ChatVibe.PLAYFUL
+    finally:
+        l0.close()

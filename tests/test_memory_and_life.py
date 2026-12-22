@@ -440,3 +440,49 @@ def test_refresh_daily_events_idempotent_prunes_old_and_respects_isolation(tmp_p
     second = ctrl.peek_fresh_ephemeral_event(is_cold_chat=True, now=today)
     assert second is not None and second.id != first.id
 
+
+def test_pull_gated_people_and_daily_recall_with_self_cooldown(tmp_path: Path) -> None:
+    ws = MemoryWorkspace(tmp_path)
+    ws.ensure_initialized()
+    ws.write_person(
+        "u1",
+        "\n".join(
+            [
+                "# 阿哲（u1）",
+                "",
+                "- 相处尺度：平时温和聊",
+                "- 喜欢折腾磁轴键盘和键帽",
+                "- 周末经常去爬山拍风景",
+            ]
+        ),
+    )
+    ws.daily_dir.mkdir(parents=True, exist_ok=True)
+    (ws.daily_dir / "2026-12-23.md").write_text(
+        "# 群聊大事记 · 2026-12-23\n\n"
+        "- 阿哲安利了一把新出的磁轴键盘，群里围观手感评测\n"
+        "- 大家讨论了周末去海边看日出的路线\n",
+        encoding="utf-8",
+    )
+
+    # 1. 无关打招呼：人物卡按需拉取必须返回空，绝不强行推送旧卡条目
+    assert ws.recall_people_for_turn("u1", ["u1"], query_text="@鲸鲸 Ciallo～") == ""
+    assert ws.recall_person_notes("u1", query_text="@鲸鲸 我们和好吧") == []
+
+    # 2. 话题命中时只拉出相关条目
+    recalled = ws.recall_people_for_turn("u1", ["u1"], query_text="这把磁轴键盘声音好脆")
+    assert "磁轴键盘" in recalled
+    assert "爬山" not in recalled
+    daily_hit = ws.turn_daily("这把磁轴键盘声音好脆", cold=False)
+    assert "磁轴键盘" in daily_hit
+
+    # 3. 机器人自己刚提过的同话题条目，自动进入冷却不再反复念叨
+    self_recent = ["你之前安利的那把磁轴键盘手感怎么样"]
+    assert ws.recall_people_for_turn(
+        "u1",
+        ["u1"],
+        query_text="磁轴键盘到货啦",
+        recent_self_texts=self_recent,
+    ) == ""
+    cooled_daily = ws.turn_daily("磁轴键盘到货啦", cold=False, recent_self_texts=self_recent)
+    assert "磁轴键盘" not in cooled_daily
+

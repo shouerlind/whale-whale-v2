@@ -4,6 +4,8 @@ import re
 from dataclasses import dataclass
 
 from whale2.brain.conversation import (
+    ChatVibe,
+    VibeCooldown,
     focus_message,
     group_context,
     quiet_reason,
@@ -127,6 +129,7 @@ class WhaleAgent:
         self.lookup = lookup
         self.life = life
         self.voice_enabled = voice_enabled
+        self.vibe_cooldown = VibeCooldown()
 
     async def process_turn(
         self,
@@ -227,6 +230,7 @@ class WhaleAgent:
             target,
             person_boundary=person_boundary,
             cold=is_cold_chat,
+            playful_cooled_down=self.vibe_cooldown.should_cool_playful(),
         )
         decision.vibe = effective_vibe
         style_examples = (
@@ -237,7 +241,7 @@ class WhaleAgent:
                     self.replyer.workspace,
                     vibe=effective_vibe,
                     query_text=latest_text,
-                    max_items=3,
+                    max_items=2 if effective_vibe == ChatVibe.CASUAL else 3,
                 ),
                 vibe=effective_vibe,
             )
@@ -277,6 +281,8 @@ class WhaleAgent:
             reply_to_msg_id=reply_to_msg_id,
         )
         guard_reply(result, recent_messages, addressed=addressed_to_self, cold=is_cold_chat)
+        if result.reply:
+            self.vibe_cooldown.record(result.decision.vibe)
         if result.reply and consumed_event_id is not None:
             self.life.mark_consumed(consumed_event_id)
         return result

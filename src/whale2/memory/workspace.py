@@ -81,6 +81,80 @@ def _jargon_key_matches(key: str, lowered_text: str) -> bool:
     return key in lowered_text
 
 
+def _extract_topic_signals(text: str) -> tuple[str, set[str], set[str]]:
+    """统一清洗文本并提取 (去噪短串, 去停用词中文双字集合, 专有 ASCII 词集合)，供记忆召回与防死咬冷却共用。"""
+    cleaned = re.sub(r"https?://\S+", " ", (text or "").strip().lower())
+    cleaned = re.sub(r"\[回复[^\]]{1,24}\]", " ", cleaned)
+    cleaned = re.sub(r"@\S{1,24}", " ", cleaned).strip()
+    if not cleaned:
+        return "", set(), set()
+    from whale2.memory.store import tokenize_for_fts
+
+    raw_tokens = set(tokenize_for_fts(cleaned, max_tokens=32).split())
+    tokens = {t for t in raw_tokens if len(t) >= 2 and t not in _DAILY_STOP_TOKENS}
+    ascii_terms = {
+        m.group(0).lower()
+        for m in _DAILY_ASCII_TERM_RE.finditer(cleaned)
+        if m.group(0).lower() not in _DAILY_STOP_TOKENS
+    }
+    return cleaned, tokens, ascii_terms
+
+
+def _memory_relevance_score(
+    item_text: str,
+    *,
+    cleaned_query: str,
+    q_tokens: set[str],
+    ascii_terms: set[str],
+) -> int:
+    """计算一条记忆与当前话题的相关度分值（零模型、确定性、高置信度）。"""
+    lowered = (item_text or "").strip().lower()
+    if not lowered or not cleaned_query:
+        return 0
+    score = 0
+    if 2 <= len(cleaned_query) <= 16 and (
+        _jargon_key_matches(cleaned_query, lowered)
+        if cleaned_query.isascii()
+        else (cleaned_query in lowered)
+    ):
+        score += 10
+    if ascii_terms:
+        matched_ascii = sum(1 for term in ascii_terms if _jargon_key_matches(term, lowered))
+        score += matched_ascii * 6
+    if q_tokens:
+        _, item_tokens, _ = _extract_topic_signals(lowered)
+        overlap = len(q_tokens & item_tokens)
+        if overlap >= 2 or (len(q_tokens) == 1 and overlap == 1):
+            score += overlap * 2
+    return score
+
+
+def _is_recently_mentioned(item_text: str, recent_self_texts: Iterable[str]) -> bool:
+    """
+    结构级防死咬冷却（Anti-Nagging Cooldown）：
+    若一条记忆（人物笔记或大事记）的核心词已出现在鲸鲸最近几条发言中，
+    本轮直接屏蔽该记忆不再注入，从源头杜绝同一老梗车轱辘连提多轮。
+    """
+    _, item_tokens, item_ascii = _extract_topic_signals(item_text)
+    if not item_tokens and not item_ascii:
+        return False
+    for raw_self in recent_self_texts:
+        cleaned_self = (raw_self or "").strip().lower()
+        if not cleaned_self:
+            continue
+        if item_ascii and any(_jargon_key_matches(term, cleaned_self) for term in item_ascii):
+            return True
+        if item_tokens:
+            _, self_tokens, _ = _extract_topic_signals(cleaned_self)
+            shared = item_tokens & self_tokens
+            if len(shared) >= 2:
+                return True
+            # 单条短核心词（如 2-3 字专名「五毛」「鸽子」）在极短记忆里命中即触发冷却
+            if len(shared) == 1 and len(item_tokens) <= 4:
+                return True
+    return False
+
+
 class MemoryWorkspace:
     """
     透明 Markdown 记忆台（借鉴 Letta Context Repositories 与 OpenClaw）：
@@ -290,6 +364,118 @@ class MemoryWorkspace:
                 notes.append(f"- {body}")
         out = [p for p in (header, boundary_line, *notes) if p]
         return "\n".join(out)
+
+    def _person_header_and_notes(self, user_id: str) -> tuple[str, list[str]]:
+        if not user_id:
+            return "", []
+        card = self.read_person(user_id)
+        if not card:
+            return "", []
+        header = ""
+        notes: list[str] = []
+        for raw_line in card.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.startswith("#") and not header:
+                header = line
+                continue
+            if not line.startswith("-"):
+                continue
+            body = line.lstrip("-•* ").strip()
+            if body.startswith(("相处尺度：", "相处尺度:", "互动尺度：", "互动尺度:")):
+                continue
+            if body:
+                notes.append(body)
+        return header, notes
+
+    def recall_person_notes(
+        self,
+        user_id: str,
+        query_text: str,
+        *,
+        recent_self_texts: Iterable[str] = (),
+        max_notes: int = 2,
+        min_score: int = 4,
+    ) -> list[str]:
+        """按当前话题相关性门控检索单人笔记（并自动冷却刚提过的旧梗），不沾边时返回空列表。"""
+        _, notes = self._person_header_and_notes(user_id)
+        if not notes or max_notes <= 0:
+            return []
+        cleaned_q, q_tokens, ascii_terms = _extract_topic_signals(query_text)
+        if not cleaned_q:
+            return []
+        recent_list = [t for t in recent_self_texts if (t or "").strip()]
+        scored: list[tuple[int, int, str]] = []
+        for idx, note in enumerate(notes):
+            if recent_list and _is_recently_mentioned(note, recent_list):
+                continue
+            score = _memory_relevance_score(
+                note,
+                cleaned_query=cleaned_q,
+                q_tokens=q_tokens,
+                ascii_terms=ascii_terms,
+            )
+            if score >= min_score:
+                scored.append((score, -idx, note))
+        scored.sort(reverse=True)
+        return [note for _, _, note in scored[:max_notes]]
+
+    def recall_people_for_turn(
+        self,
+        focus_uid: str,
+        active_uids: Iterable[str],
+        *,
+        query_text: str,
+        recent_self_texts: Iterable[str] = (),
+        max_focus_notes: int = 2,
+        max_other_notes: int = 2,
+    ) -> str:
+        """
+        结构级「按话题按需召回」群友记忆：
+        - 绝不再每轮全量硬塞 5 个人 40 条杂事（防止发个打招呼就被硬套旧梗）；
+        - 只有当前话题真撞上某条笔记、且鲸鲸最近几句还没提过该梗时，才精准抽出 1-2 条注入。
+        """
+        recent_list = [t for t in recent_self_texts if (t or "").strip()]
+        blocks: list[str] = []
+        if focus_uid:
+            header, _ = self._person_header_and_notes(focus_uid)
+            hits = self.recall_person_notes(
+                focus_uid,
+                query_text,
+                recent_self_texts=recent_list,
+                max_notes=max_focus_notes,
+                min_score=4,
+            )
+            if hits:
+                title = header or f"# {focus_uid}"
+                blocks.append(
+                    "[当前搭话对象命中记忆（仅因与眼前话题相关才召回，可顺嘴轻带一句，不硬背简历）]\n"
+                    f"{title}\n" + "\n".join(f"- {n}" for n in hits)
+                )
+
+        other_lines: list[str] = []
+        seen: set[str] = {focus_uid} if focus_uid else set()
+        for uid in active_uids:
+            if not uid or uid in seen:
+                continue
+            seen.add(uid)
+            header, _ = self._person_header_and_notes(uid)
+            hits = self.recall_person_notes(
+                uid,
+                query_text,
+                recent_self_texts=recent_list,
+                max_notes=1,
+                min_score=6,
+            )
+            if hits:
+                who = header.lstrip("# ").strip() if header else uid
+                other_lines.append(f"- {who}：{hits[0]}")
+                if len(other_lines) >= max_other_notes:
+                    break
+        if other_lines:
+            blocks.append("[同场群友相关记忆]\n" + "\n".join(other_lines))
+        return "\n\n".join(blocks)
 
     def render_people_for_turn(
         self,
@@ -612,10 +798,17 @@ class MemoryWorkspace:
         files.sort(key=lambda p: p.name, reverse=True)
         return files[: max(0, max_days)]
 
-    def turn_daily(self, text: str, *, cold: bool, topic_text: str = "") -> str:
+    def turn_daily(
+        self,
+        text: str,
+        *,
+        cold: bool,
+        topic_text: str = "",
+        recent_self_texts: Iterable[str] = (),
+    ) -> str:
         """
-        跨天大事记按需召回：
-        1. 冷场破冰：返回近 2 天精简大事记；
+        跨天大事记按需召回（含刚提过自动冷却）：
+        1. 冷场破冰：返回近 2 天精简大事记（过滤刚提过的条目）；
         2. 明确带时间/回忆词（昨天/上次/记得等）：检索近 7 天，泛问无词命中时兜底近 2 天；
         3. 普通接话：即使不带时间词，也用当前话题对近 3 天大事记做高置信度匹配（仅真撞上连续剧才注入 1-2 条）。
         """
@@ -625,11 +818,23 @@ class MemoryWorkspace:
         if not query:
             return ""
         if _DAILY_RECALL_CUE_RE.search(text or ""):
-            hits = self.search_daily(query, max_days=7, max_hits=3, min_score=2)
+            hits = self.search_daily(
+                query,
+                max_days=7,
+                max_hits=3,
+                min_score=2,
+                recent_self_texts=recent_self_texts,
+            )
             if hits:
                 return "\n".join(hits)
             return self.render_recent_daily(days=2, max_items_per_day=3)
-        hits = self.search_daily(query, max_days=3, max_hits=2, min_score=6)
+        hits = self.search_daily(
+            query,
+            max_days=3,
+            max_hits=2,
+            min_score=6,
+            recent_self_texts=recent_self_texts,
+        )
         return "\n".join(hits)
 
     def render_recent_daily(
@@ -659,22 +864,13 @@ class MemoryWorkspace:
         max_days: int = 14,
         max_hits: int = 4,
         min_score: int = 1,
+        recent_self_texts: Iterable[str] = (),
     ) -> list[str]:
         """在最近两周的 DAILY 大事记里按专有名词与去停用词中文双字切分快速检索跨天记忆。"""
-        q = re.sub(r"https?://\S+", " ", (query or "").strip().lower())
-        q = re.sub(r"\[回复[^\]]{1,24}\]", " ", q)
-        q = re.sub(r"@\S{1,24}", " ", q).strip()
-        if not q:
+        cleaned_q, q_tokens, ascii_terms = _extract_topic_signals(query)
+        if not cleaned_q:
             return []
-        from whale2.memory.store import tokenize_for_fts
-
-        raw_q_tokens = set(tokenize_for_fts(q, max_tokens=32).split())
-        q_tokens = {t for t in raw_q_tokens if len(t) >= 2 and t not in _DAILY_STOP_TOKENS}
-        ascii_terms = {
-            m.group(0).lower()
-            for m in _DAILY_ASCII_TERM_RE.finditer(q)
-            if m.group(0).lower() not in _DAILY_STOP_TOKENS
-        }
+        recent_list = [t for t in recent_self_texts if (t or "").strip()]
         scored: list[tuple[int, str, str]] = []
         for path in self._recent_daily_files(max_days=max_days):
             day_label = path.stem
@@ -684,21 +880,14 @@ class MemoryWorkspace:
                 item = line[2:].strip()
                 if not item:
                     continue
-                lowered = item.lower()
-                score = 0
-                if len(q) <= 16 and (_jargon_key_matches(q, lowered) if q.isascii() else (q in lowered)):
-                    score += 10
-                if ascii_terms:
-                    matched_ascii = sum(1 for term in ascii_terms if _jargon_key_matches(term, lowered))
-                    score += matched_ascii * 6
-                if q_tokens:
-                    item_tokens = {
-                        t for t in tokenize_for_fts(lowered, max_tokens=64).split()
-                        if len(t) >= 2 and t not in _DAILY_STOP_TOKENS
-                    }
-                    overlap = len(q_tokens & item_tokens)
-                    if overlap >= 2 or (len(q_tokens) == 1 and overlap == 1):
-                        score += overlap * 2
+                if recent_list and _is_recently_mentioned(item, recent_list):
+                    continue
+                score = _memory_relevance_score(
+                    item,
+                    cleaned_query=cleaned_q,
+                    q_tokens=q_tokens,
+                    ascii_terms=ascii_terms,
+                )
                 if score >= min_score:
                     scored.append((score, day_label, f"[{day_label}] {item}"))
         scored.sort(key=lambda row: (row[0], row[1]), reverse=True)

@@ -24,8 +24,8 @@ SLEEP_SYSTEM_PROMPT = """你是鲸鲸的睡眠期离线记忆整理代理（Slee
     {
       "user_id": "群友id（取方括号里的id，不要填self）",
       "nickname": "常用昵称",
-      "rapport": "可选：有明确互动证据时概括和此人的相处尺度与雷区（如「能互损接抽象，聊工作烦恼时别开玩笑」，不超过32字；无新证据填 空字符串 以保留旧尺度）",
-      "merged_notes": ["把该群友已有印象与今日新观察融合去重后的精炼条目，最多保留 8 条，每条不超过32字"]
+      "rapport": "可选：有明确互动证据时概括此人的安全雷区与语气偏好（如「聊工作烦恼时别开玩笑」「偏好温和别怼」，不超过32字；绝不写鼓励互损/开涮鲸鲸的指令；无新证据填空字符串以保留旧尺度）",
+      "merged_notes": ["把该群友已有印象与今日新观察融合去重后的精炼条目，只记此人自身的兴趣/技能/生活动态，最多保留 8 条，每条不超过32字"]
     }
   ],
   "daily_highlights": [
@@ -47,8 +47,10 @@ SLEEP_SYSTEM_PROMPT = """你是鲸鲸的睡眠期离线记忆整理代理（Slee
 1. 黑话挖掘（Jargon Miner）：只提取有明确多次上下文证据、以后在群里还会用到的黑话、谐音梗或工具简称；一次性人名/普通名词/猜不准的不要写；**绝不要把群内其他机器人的名字、ID 或唤醒前缀（见[群背景与已知机器人]）误学成群友简称或黑话**。
 2. 人物卡增量更新（Speaker-centered Compaction）：**只输出本批群聊中有实质新观察、新进展的群友**；如果某群友的[已有印象卡]在本批里没有值得新增或修订的新内容，**直接省略，不要把旧卡原样重抄进 people_updates**！需要更新时结合旧卡融合去重，总数严格不超过 8 条；绝不把 A 的事安到 B 头上；忽略只有一两句水话的路人。
 3. 习惯自省（Feedback / Self-Interaction → Pending Habits）：优先从[群友原始反馈记录]提炼；即使没有原始反馈记录，若[本批群聊原话]里出现群友明确纠正、打假、教导或吐槽 `[self]` 发言的真实互动（如指出鲸鲸瞎编、记错事实、复读、插话突兀），也可对照[已有生效相处习惯]和[当前待审习惯]，提炼 0–1 条尚未出现过的新建议写入 habits_updates；写清「遇到什么情境 → 具体怎么做」（如「被问用什么语音合成 → 不确定的技术细节别瞎编，直接说不太清楚」），绝不写「严禁/必须/下次注意」式空洞口号。没有明确纠偏/教导证据时返回 []，切勿硬凑。
-4. 防回环（Anti Recall-loop）：绝对不要把机器人自己念叨的生活琐事（如上课、食堂吃饭、烫嘴）写进长期记忆或大事记。
-5. 重点看明确引用后别人怎么接、当事人是否跟着玩。有明确证据时在 rapport 写清此人的相处尺度（比如「能随便互损回撩」「偏好温和别怼」「提某事时别开玩笑」），不因一次自嘲给人乱贴标签；没有新证据时 rapport 留空，系统会自动保留旧卡里的相处尺度。style_examples 只挑本批里群友接得特别地道、好笑或走心的 0–2 组真人原话对（必须原样摘自真人，没有亮点就返回 []）。
+4. 防回环（Anti Recall-loop）：
+   - 绝对不要把机器人自己念叨的生活琐事（如上课、食堂吃饭、烫嘴）写进长期记忆或大事记；
+   - **绝对不要把群友围绕 `[self]`（鲸鲸）的斗嘴、调侃、威胁或算旧账（如「炖了鲸鲸」「回炉」「开涮鲸鲸」「吐槽鲸鲸反驳型/人机/话密」）写进 `people_updates`、`daily_highlights` 或 `style_examples`**！这类互动若有纠偏价值只能提炼到 `habits_updates`，人物卡只记录群友自身稳定的兴趣、技能与生活。
+5. 重点看明确引用后别人怎么接、当事人是否跟着玩。有明确证据时在 rapport 写清此人的安全雷区与偏好（如「偏好温和别怼」「提某事时别开玩笑」「平时轻松聊即可」），绝不写成「爱开涮鲸鲸、被回嘴照样玩」这类诱发互损循环的描述；没有新证据时 rapport 留空，系统会自动保留旧卡里的相处尺度。style_examples 只挑本批里群友之间接得特别地道、好笑或走心的 0–2 组真人原话对（必须原样摘自真人，没有亮点就返回 []）。
 6. JSON 格式铁律：所有字符串值内部严禁出现英文双引号 "，需要引用请一律用中文「」引号。
 7. 严控单批输出体量：people_updates 最多保留本批最有实质新进展的 6 位群友，new_jargon 最多 3 条，daily_highlights 最多 3 条，确保整段 JSON 紧凑不超长截断。"""
 
@@ -63,6 +65,21 @@ GROUP_REFRESH_SYSTEM_PROMPT = """你是鲸鲸的周期性群像整理代理。�
    - 不要重复写 SOUL.md 的人设细则或说话禁令；
    - 不要把具体某一天的偶发琐事、机器人自己的生活事件写进长期群背景。
 4. **尊重原汁原味氛围**：客观概括群里真实的玩梗风格、笑声习惯和互动热度，不要强行净化或端着说教。"""
+
+
+_SELF_META_TARGET_RE = re.compile(r"(鲸鲸|\[self\]|机器人|(?<![a-z0-9])bot(?![a-z0-9])|反驳型|人机)", re.IGNORECASE)
+_SELF_META_BANTER_RE = re.compile(
+    r"(炖|回炉|开涮|回嘴|调侃|吐槽|调教|算账|讨债|封号|踢了|幻觉|人机|反驳型|(?<![a-z0-9])ai(?![a-z0-9])|寻思|话密|互损|怼|威胁|起哄|追着念|拔网线)",
+    re.IGNORECASE,
+)
+
+
+def _is_self_meta_banter(text: str) -> bool:
+    """过滤围绕机器人自身展开的斗嘴/调侃/吐槽，避免写入长期记忆后触发跨日互损回环。"""
+    s = (text or "").strip()
+    if not s:
+        return False
+    return bool(_SELF_META_TARGET_RE.search(s) and _SELF_META_BANTER_RE.search(s))
 
 
 def _strip_rapport_prefix(text: str) -> tuple[bool, str]:
@@ -374,17 +391,25 @@ class SleepConsolidator:
                 nick = " ".join((speakers[uid] or uid).split())
                 existing = self.workspace.read_person(uid)
                 old_boundary = self.workspace.extract_person_boundary(uid)
+                if _is_self_meta_banter(old_boundary):
+                    old_boundary = ""
                 old_lines = [
                     line[2:].strip()
                     for line in existing.splitlines()
-                    if line.startswith("- ") and not _strip_rapport_prefix(line[2:])[0]
+                    if line.startswith("- ")
+                    and not _strip_rapport_prefix(line[2:])[0]
+                    and not _is_self_meta_banter(line[2:])
                 ]
 
                 raw_rapport = p.get("rapport")
                 rapport = ""
                 if isinstance(raw_rapport, str):
                     _, cleaned_rapport = _strip_rapport_prefix(raw_rapport)
-                    if cleaned_rapport and not self.life.is_recall_loop_text(cleaned_rapport):
+                    if (
+                        cleaned_rapport
+                        and not self.life.is_recall_loop_text(cleaned_rapport)
+                        and not _is_self_meta_banter(cleaned_rapport)
+                    ):
                         rapport = cleaned_rapport[:50]
 
                 # 兼容新版 merged_notes 与旧版 notes 字段
@@ -393,11 +418,15 @@ class SleepConsolidator:
                     raw_notes = []
                 extracted_notes: list[str] = []
                 for n in raw_notes:
-                    if not isinstance(n, str) or self.life.is_recall_loop_text(n):
+                    if (
+                        not isinstance(n, str)
+                        or self.life.is_recall_loop_text(n)
+                        or _is_self_meta_banter(n)
+                    ):
                         continue
                     is_rap, clean_n = _strip_rapport_prefix(n)
                     if is_rap:
-                        if clean_n and not rapport:
+                        if clean_n and not rapport and not _is_self_meta_banter(clean_n):
                             rapport = clean_n[:50]
                         continue
                     if clean_n:
@@ -429,7 +458,12 @@ class SleepConsolidator:
 
             for hl in data.get("daily_highlights") or []:
                 hl_str = str(hl).strip()
-                if hl_str and not self.life.is_recall_loop_text(hl_str) and hl_str not in report.daily_highlights:
+                if (
+                    hl_str
+                    and not self.life.is_recall_loop_text(hl_str)
+                    and not _is_self_meta_banter(hl_str)
+                    and hl_str not in report.daily_highlights
+                ):
                     report.daily_highlights.append(hl_str)
 
             raw_examples = data.get("style_examples") or []
@@ -443,7 +477,12 @@ class SleepConsolidator:
                     rep = " ".join(str(ex.get("reply") or "").split())[:60]
                     if not trig or not rep:
                         continue
-                    if self.life.is_recall_loop_text(trig) or self.life.is_recall_loop_text(rep):
+                    if (
+                        self.life.is_recall_loop_text(trig)
+                        or self.life.is_recall_loop_text(rep)
+                        or _is_self_meta_banter(trig)
+                        or _is_self_meta_banter(rep)
+                    ):
                         continue
                     if not verify_human_reply(rep, human_texts):
                         continue

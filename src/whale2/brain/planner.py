@@ -221,12 +221,15 @@ class Planner:
         focus = focus_message(window, addressed_to_self)
         _, fresh = split_context_window(window)
         topic = [m.text for _, m in fresh if not m.directed_elsewhere]
+        focus_query = "\n".join(p for p in (focus.text, focus.media_summary or "") if p.strip())
+        recent_self_texts = [m.text for m in window if m.is_self][-4:]
         jargon_hits = self.workspace.match_jargon_in_text("\n".join(topic + [focus.text]))
         habits_text = self.workspace.render_habits()
         recent_daily = self.workspace.turn_daily(
             focus.text,
             cold=is_cold_chat,
             topic_text=focus.media_summary or "",
+            recent_self_texts=recent_self_texts,
         )
 
         user_parts = [
@@ -240,14 +243,20 @@ class Planner:
         person_boundary = self.workspace.extract_person_boundary(focus.user_id) if not focus.is_self else ""
         if person_boundary and not is_cold_chat:
             user_parts.append(f"[对象相处尺度（决定能否互损/调戏）] {focus.nickname}：{person_boundary}")
-        person_brief = (
-            self.workspace.render_person_brief(focus.user_id, max_notes=4, include_boundary=False)
+        person_hits = (
+            self.workspace.recall_person_notes(
+                focus.user_id,
+                focus_query,
+                recent_self_texts=recent_self_texts,
+                max_notes=2,
+            )
             if not focus.is_self and not is_cold_chat
-            else ""
+            else []
         )
-        if person_brief:
+        if person_hits:
             user_parts.append(
-                f"[当前发言人速写（若话题正好撞上他的老梗或习惯，angle 可自然借梗，不沾边别硬提）]\n{person_brief}"
+                "[当前发言人命中记忆（仅因与眼前话题相关才召回，angle 可自然轻带一句，不沾边别提）]\n"
+                + "\n".join(f"- {note}" for note in person_hits)
             )
         tone = tone_hint(window, focus)
         if tone and not is_cold_chat:

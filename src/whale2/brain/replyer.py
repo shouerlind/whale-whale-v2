@@ -137,15 +137,29 @@ class Replyer:
         partitioned_chat = format_partitioned_chat(window)
         focus_msg = target or window[-1]
         focus_uid = focus_msg.user_id if not focus_msg.is_self else ""
+        focus_query = "\n".join(
+            p for p in (focus_msg.text, focus_msg.media_summary or "", angle or "") if p.strip()
+        )
+        recent_self_texts = [m.text for m in window if m.is_self][-4:]
         active_uids = [m.user_id for m in reversed(window) if not m.is_self]
-        people_cards = self.workspace.render_people_for_turn(
-            focus_uid, active_uids, max_others=3
+        people_cards = (
+            ""
+            if is_cold_chat
+            else self.workspace.recall_people_for_turn(
+                focus_uid,
+                active_uids,
+                query_text=focus_query,
+                recent_self_texts=recent_self_texts,
+                max_focus_notes=2,
+                max_other_notes=2,
+            )
         )
         habits_text = self.workspace.render_habits()
         recent_daily = self.workspace.turn_daily(
             focus_msg.text,
             cold=is_cold_chat,
             topic_text=focus_msg.media_summary or "",
+            recent_self_texts=recent_self_texts,
         )
 
         user_parts: list[str] = [f"[当前北京时间] {format_cst_now()}"]

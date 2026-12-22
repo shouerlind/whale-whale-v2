@@ -4,6 +4,7 @@ from whale2.brain.agent import AgentTurnResult, _is_quotable_msg_id, guard_reply
 from whale2.brain.conversation import (
     STYLE_GUIDE,
     ChatVibe,
+    VibeCooldown,
     focus_message,
     group_context,
     quiet_reason,
@@ -45,6 +46,7 @@ class SingleHopBrain:
         self.life = life
         self.model = model
         self.disable_thinking = disable_thinking
+        self.vibe_cooldown = VibeCooldown()
 
     def _build_system_prompt(self) -> str:
         return (
@@ -98,10 +100,28 @@ class SingleHopBrain:
         chat_lines = format_partitioned_chat(window)
         active_uids = [m.user_id for m in reversed(window) if not m.is_self]
         focus_uid = focus.user_id if not focus.is_self else ""
-        people_cards = self.workspace.render_people_for_turn(focus_uid, active_uids, max_others=3)
+        focus_query = "\n".join(p for p in (focus.text, focus.media_summary or "") if p.strip())
+        recent_self_texts = [m.text for m in window if m.is_self][-4:]
+        people_cards = (
+            ""
+            if is_cold_chat
+            else self.workspace.recall_people_for_turn(
+                focus_uid,
+                active_uids,
+                query_text=focus_query,
+                recent_self_texts=recent_self_texts,
+                max_focus_notes=2,
+                max_other_notes=2,
+            )
+        )
         focus_boundary = self.workspace.extract_person_boundary(focus.user_id) if not focus.is_self else ""
         baseline_vibe, baseline_directive = resolve_effective_vibe(
-            ChatVibe.CASUAL, window, focus, person_boundary=focus_boundary, cold=is_cold_chat
+            ChatVibe.CASUAL,
+            window,
+            focus,
+            person_boundary=focus_boundary,
+            cold=is_cold_chat,
+            playful_cooled_down=self.vibe_cooldown.should_cool_playful(),
         )
         social = (
             ""
@@ -126,6 +146,7 @@ class SingleHopBrain:
             focus.text,
             cold=is_cold_chat,
             topic_text=focus.media_summary or "",
+            recent_self_texts=recent_self_texts,
         )
         life_hint = self.life.pull_context_if_asked(
             focus.text,
@@ -210,7 +231,12 @@ class SingleHopBrain:
                 else ""
             )
             decision.vibe, _ = resolve_effective_vibe(
-                decision.vibe, window, target, person_boundary=target_boundary, cold=is_cold_chat
+                decision.vibe,
+                window,
+                target,
+                person_boundary=target_boundary,
+                cold=is_cold_chat,
+                playful_cooled_down=self.vibe_cooldown.should_cool_playful(),
             )
         reply = sanitize_reply(str(data.get("reply") or "")) if decision.action == PlanAction.REPLY else None
         result = AgentTurnResult(
@@ -225,6 +251,8 @@ class SingleHopBrain:
             ),
         )
         guard_reply(result, recent_messages, addressed=addressed_to_self, cold=is_cold_chat)
+        if result.reply:
+            self.vibe_cooldown.record(result.decision.vibe)
         if result.reply and consumed_event_id is not None:
             self.life.mark_consumed(consumed_event_id)
         return result
