@@ -950,6 +950,12 @@ def test_sanitize_reply_and_too_chatty_vibe_downgrade() -> None:
     assert "认怂" in directive
     assert "话密" in tone_hint([target], target)
 
+    # 打招呼、问事实或要求翻篇时，绝不放行 playful 互损频道
+    for text in ("@鲸鲸 Ciallo～(∠・ω< )⌒★", "@鲸鲸 这五毛能不能让他过去，不提了", "@鲸鲸 你到底认不认识鸽子"):
+        msg = ChatMessage("m2", 3000, "u1", "阿哲", text, False, addressed_to_self=True)
+        v2, _ = resolve_effective_vibe(ChatVibe.PLAYFUL, [msg], msg)
+        assert v2 == ChatVibe.CASUAL
+
     assert is_feedback_signal("话密了哦", addressed_to_self=True) is True
     assert is_feedback_signal("你怎么成反驳型人格了", addressed_to_self=True) is True
     assert is_feedback_signal("别™寻思了", addressed_to_self=False, seconds_since_last_self=15.0) is True
