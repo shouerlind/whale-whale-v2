@@ -12,9 +12,25 @@ import httpx
 from whale2.tools.link import is_safe_public_url
 
 VISION_PROMPT = (
-    "用一句不超过 45 字的简短中文概括这张群聊图片/表情包/截图："
-    "重点说清【画面内容 + 玩梗笑点或情绪】，不要写「这是一张图片」之类的套话。"
+    "开头先用方括号标出图片类型（只能从 [表情包] [截图] [照片] [插画] [其他] 五选一；"
+    "仅纯表情包/斗图梗图/Q版反应贴纸标 [表情包]，游戏界面/皮肤商店/聊天记录/报错弹窗/网页/实拍均标 [截图] 或 [照片]），"
+    "再紧跟一句不超过 45 字的简短中文概括【画面内容 + 玩梗笑点或情绪】，不要写「这是一张图片」之类的套话。"
 )
+
+_VISION_CATEGORY_RE = re.compile(
+    r"^\s*[\[【]\s*(表情包|截图|照片|插画|其他)\s*[\]】]\s*[:：\-—]?\s*"
+)
+
+
+def parse_vision_summary(raw: str) -> tuple[str | None, str]:
+    """解析视觉摘要开头的类型标签，返回 (类型或 None, 去掉标签后的干净摘要)。"""
+    text = " ".join((raw or "").split()).strip()
+    if not text:
+        return None, ""
+    m = _VISION_CATEGORY_RE.match(text)
+    if not m:
+        return None, text
+    return m.group(1), text[m.end() :].strip()
 
 _MAX_IMAGE_BYTES = 6 * 1024 * 1024
 
@@ -154,7 +170,8 @@ class VisionCache:
                         on_described(raw_bytes, mime, digest, cached)
                     except Exception:
                         pass
-                return cached
+                _, clean_cached = parse_vision_summary(cached)
+                return clean_cached or cached
 
             b64 = base64.b64encode(raw_bytes).decode("ascii")
             payload = {
@@ -193,14 +210,15 @@ class VisionCache:
                     llm_resp.json()["choices"][0]["message"].get("content") or ""
                 ).strip()
                 if summary and not is_vision_refusal(summary):
-                    clean_summary = summary[:100]
-                    self.put_cached(digest, clean_summary, ts_ms)
+                    stored_summary = summary[:110]
+                    self.put_cached(digest, stored_summary, ts_ms)
                     if on_described is not None:
                         try:
-                            on_described(raw_bytes, mime, digest, clean_summary)
+                            on_described(raw_bytes, mime, digest, stored_summary)
                         except Exception:
                             pass
-                    return clean_summary
+                    _, clean_summary = parse_vision_summary(stored_summary)
+                    return (clean_summary or stored_summary)[:100]
         except Exception:
             return None
         return None

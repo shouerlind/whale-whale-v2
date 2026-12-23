@@ -12,6 +12,7 @@ from PIL import Image, UnidentifiedImageError
 
 from whale2.brain.conversation import ChatVibe, parse_vibe
 from whale2.memory.store import tokenize_for_fts
+from whale2.tools.vision import parse_vision_summary
 
 _MAX_STOLEN_BYTES = int(2.5 * 1024 * 1024)
 _MIN_SIDE_PX = 64
@@ -36,10 +37,10 @@ _PIL_FMT_EXT: dict[str, str] = {
 _NON_MEME_SUMMARY_RE = re.compile(
     r"截图|聊天记录|群聊|对话|二维码|收款码|付款码|账单|发票|身份证|证件|自拍|实拍|风景|美食|外卖|"
     r"代码|报错|终端|桌面|网页|主页|项目页|仓库|github|排行榜|成绩单|课表|订单|通知|海报|照片|合影|风景照|"
-    r"壁纸|插画|立绘|风景画|床单|宠物照|真猫|奶猫|书页|樱花|银杏|大道|长椅|"
+    r"壁纸|插画|立绘|风景画|床单|宠物照|真猫|奶猫|书页|樱花|银杏|大道|长椅|台阶|"
     r"镜头前|镜头|年轻女生|年轻男生|女生|男生|美女|帅哥|人脸|真人|字幕|视频|片段|"
     r"事故报告|报告|新闻|文章|告示|公告|牌匾|招牌|热力图|界面|屏幕|电脑|手机|表格|数据|榜单|"
-    r"帖子|评论区|知乎|微博|朋友圈|小红书|抖音|推特|游戏画面",
+    r"帖子|评论区|知乎|微博|朋友圈|小红书|抖音|推特|游戏画面|皮肤|技能面板|服务器维护|应用程序|弹窗|连发",
     re.IGNORECASE,
 )
 # 正向表情包/梗图线索（仅放行明确表情包/二次元/卡通/配字梗图；GIF 动图仍需过黑名单与尺寸校验）
@@ -122,7 +123,10 @@ def _validate_meme_image(raw_bytes: bytes, mime: str, summary: str) -> str | Non
     """
     if not raw_bytes or len(raw_bytes) > _MAX_STOLEN_BYTES:
         return None
-    clean_summary = " ".join((summary or "").split()).strip()
+    category, clean_summary = parse_vision_summary(summary)
+    # 视觉模型已显式判为非表情包（[截图]/[照片]/[插画]/[其他]）时直接一票否决
+    if category is not None and category != "表情包":
+        return None
     if not clean_summary or _NON_MEME_SUMMARY_RE.search(clean_summary):
         return None
     try:
@@ -140,7 +144,7 @@ def _validate_meme_image(raw_bytes: bytes, mime: str, summary: str) -> str | Non
         return None
     if (max(width, height) / max(1, min(width, height))) > _MAX_ASPECT_RATIO:
         return None
-    if not is_animated and fmt != "GIF" and not _MEME_SUMMARY_RE.search(clean_summary):
+    if category != "表情包" and not is_animated and fmt != "GIF" and not _MEME_SUMMARY_RE.search(clean_summary):
         return None
     return ext
 
@@ -294,7 +298,8 @@ class StickerPicker:
         ext = _validate_meme_image(raw_bytes, mime, summary)
         if ext is None:
             return None
-        tags, vibes, mood = extract_meme_metadata(summary)
+        _, clean_summary = parse_vision_summary(summary)
+        tags, vibes, mood = extract_meme_metadata(clean_summary)
         if not tags:
             return None
 
@@ -319,7 +324,7 @@ class StickerPicker:
                 "tags": [t.lower() for t in tags],
                 "mood": mood,
                 "vibes": vibes,
-                "caption": " ".join(summary.split())[:100],
+                "caption": clean_summary[:100],
                 "source": "stolen",
                 "sha256": short_hash,
                 "seen_count": 1,

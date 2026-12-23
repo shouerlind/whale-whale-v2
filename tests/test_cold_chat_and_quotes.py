@@ -164,7 +164,7 @@ async def test_cold_chat_passes_life_hint_to_planner_and_burns_only_on_reply(
         life,
     )
     res_ok = await agent_ok.process_turn(
-        [ChatMessage("m1", 1000, "u1", "阿哲", "[表情]", False)],
+        [ChatMessage("m1", 1000, "u1", "阿哲", "半小时前的旧消息每天准点全红", False)],
         addressed_to_self=False,
         is_cold_chat=True,
     )
@@ -173,6 +173,8 @@ async def test_cold_chat_passes_life_hint_to_planner_and_burns_only_on_reply(
     assert res_ok.reply_to_msg_id is None
     assert fresh_summary in reply_llm.calls[0][-1]["content"]
     assert fresh_summary in reply_llm.calls[1][-1]["content"]
+    # 冷场时 Replyer 不再被塞入半小时前的陈旧群聊，物理阻断冷场复读旧消息
+    assert "半小时前的旧消息每天准点全红" not in reply_llm.calls[1][-1]["content"]
     assert life.peek_fresh_ephemeral_event(is_cold_chat=True, now=now) is None
 
 

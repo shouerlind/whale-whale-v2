@@ -813,7 +813,11 @@ class MemoryWorkspace:
         3. 普通接话：即使不带时间词，也用当前话题对近 3 天大事记做高置信度匹配（仅真撞上连续剧才注入 1-2 条）。
         """
         if cold:
-            return self.render_recent_daily(days=2, max_items_per_day=3)
+            return self.render_recent_daily(
+                days=2,
+                max_items_per_day=3,
+                recent_self_texts=recent_self_texts,
+            )
         query = "\n".join(part for part in (text or "", topic_text or "") if part.strip()).strip()
         if not query:
             return ""
@@ -842,14 +846,18 @@ class MemoryWorkspace:
         *,
         days: int = 2,
         max_items_per_day: int = 5,
+        recent_self_texts: Iterable[str] = (),
     ) -> str:
-        """渲染最近 N 天的精简大事记，给大脑提供跨天记忆连续性且严格控制 token 体积。"""
+        """渲染最近 N 天的精简大事记（跳过机器人最近刚提过的条目），严格控制 token 体积。"""
+        self_texts = [t for t in recent_self_texts if (t or "").strip()]
         blocks: list[str] = []
         for path in self._recent_daily_files(max_days=days):
             lines = [
                 line[2:].strip()
                 for line in self._read_text(path).splitlines()
-                if line.startswith("- ") and line[2:].strip()
+                if line.startswith("- ")
+                and line[2:].strip()
+                and not _is_recently_mentioned(line[2:].strip(), self_texts)
             ][:max_items_per_day]
             if not lines:
                 continue

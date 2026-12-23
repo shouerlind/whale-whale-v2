@@ -11,6 +11,24 @@ from urllib.parse import urlparse
 import httpx
 
 _RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+_THINK_BLOCK_RE = re.compile(r"<(?:think|thought)\b[^>]*>.*?</(?:think|thought)>", re.IGNORECASE | re.DOTALL)
+_ORPHAN_THINK_CLOSE_RE = re.compile(r"</(?:think|thought)>", re.IGNORECASE)
+_UNCLOSED_THINK_OPEN_RE = re.compile(r"<(?:think|thought)\b[^>]*>.*$", re.IGNORECASE | re.DOTALL)
+
+
+def strip_thinking_tags(text: str) -> str:
+    """剥离模型思考链残余标签（含完整 <think>...</think>、网关省略左标签的孤立 </think> 及未闭合尾段）。"""
+    s = (text or "").strip()
+    if not s:
+        return ""
+    s = _THINK_BLOCK_RE.sub("", s)
+    # 实测部分上游网关会吞掉左标签 <think>，直接输出「思考草稿</think>正式回复」
+    close_matches = list(_ORPHAN_THINK_CLOSE_RE.finditer(s))
+    if close_matches:
+        after = s[close_matches[-1].end() :].strip()
+        s = after if after else s[: close_matches[0].start()].strip()
+    s = _UNCLOSED_THINK_OPEN_RE.sub("", s)
+    return s.strip()
 
 
 @dataclass
@@ -325,7 +343,7 @@ class OpenAICompatClient:
                 data = resp.json()
                 latency_ms = int((time.perf_counter() - t0) * 1000)
                 choice = data["choices"][0]
-                content = (choice.get("message", {}).get("content") or "").strip()
+                content = strip_thinking_tags(choice.get("message", {}).get("content") or "")
                 finish_reason = str(choice.get("finish_reason") or "")
                 return LLMResponse(
                     content=content,

@@ -5,7 +5,7 @@ import asyncio
 from whale2.channel.onebot11 import ChannelAdapter, IncomingMessage
 from whale2.tools.link import LinkSummaryCache
 from whale2.tools.stickers import StickerPicker
-from whale2.tools.vision import VisionCache
+from whale2.tools.vision import VisionCache, parse_vision_summary
 
 
 class MediaEnricher:
@@ -39,7 +39,8 @@ class MediaEnricher:
                 summary=summary,
             )
             if saved is not None and self.sticker_picker.last_collected_is_new:
-                print(f"[sticker] 已收录群友梗图：{saved.name} ({summary[:24]})", flush=True)
+                _, clean_summary = parse_vision_summary(summary)
+                print(f"[sticker] 已收录群友梗图：{saved.name} ({clean_summary[:24]})", flush=True)
         except Exception:
             pass
 

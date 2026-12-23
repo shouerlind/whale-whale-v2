@@ -943,6 +943,13 @@ def test_sanitize_reply_and_too_chatty_vibe_downgrade() -> None:
 
     assert sanitize_reply("@UserA 你这存图品味太抽象了") == "你这存图品味太抽象了"
     assert sanitize_reply("我摊牌了——我就直说吧") == "我摊牌了，我就直说吧"
+    # 剥离完整思考链、上游省略左标签的孤立 </think> 及未闭合尾段
+    assert sanitize_reply("<think>内部草稿</think>正式短句") == "正式短句"
+    assert (
+        sanitize_reply("所以你现在是装忙还是真忙，在线等</think>所以哪张才是你现在的真实状态")
+        == "所以哪张才是你现在的真实状态"
+    )
+    assert sanitize_reply("正常回复<think>未闭合思考尾段") == "正常回复"
 
     target = ChatMessage("m1", 2000, "u1", "阿哲", "@鲸鲸 话密了哦", False, addressed_to_self=True)
     vibe, directive = resolve_effective_vibe(ChatVibe.PLAYFUL, [target], target)
@@ -984,6 +991,7 @@ async def test_sleep_consolidator_filters_self_meta_banter_loop(tmp_path: Path) 
                     ],
                     "daily_highlights": [
                         "群友起哄把鲸鲸拿去炖了",
+                        "阿哲与鲸鲸和解现场，五毛旧账又被翻出来",
                         "阿哲分享了新的磁轴键盘试手感报告",
                     ],
                     "style_examples": [

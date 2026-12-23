@@ -5,7 +5,7 @@ import re
 from whale2.brain.conversation import STYLE_GUIDE, ChatVibe, VIBE_PLAYBOOK, vibe_temperature
 from whale2.brain.planner import format_cst_now, format_partitioned_chat
 from whale2.legacy_db import ChatMessage
-from whale2.llm import LLMClient
+from whale2.llm import LLMClient, strip_thinking_tags
 from whale2.memory.store import tokenize_for_fts
 from whale2.memory.workspace import MemoryWorkspace
 
@@ -19,8 +19,8 @@ _ECHO_LEADING_SEP_CHARS = " \t\r\n，,。、；;：:！？!?~～—-…."
 
 
 def sanitize_reply(raw: str) -> str:
-    """极轻底线清洗：不改语风，只清除剧本括号前缀、句首假 @、长破折号和多余引号。"""
-    text = raw.strip()
+    """极轻底线清洗：剥离思考链残余标签、剧本括号前缀、句首假 @、长破折号和多余引号。"""
+    text = strip_thinking_tags(raw)
     text = _SELF_PREFIX_RE.sub("", text)
     text = _STAGE_PREFIX_RE.sub("", text)
     stripped_at = _FAKE_AT_PREFIX_RE.sub("", text)
@@ -114,7 +114,8 @@ class Replyer:
             f"{STYLE_GUIDE}\n\n"
             "## 输出要求\n"
             "- 直接输出你要发到群里的那一句话，不要解释，不要加引号，不要加角色名前缀，不要写「（正在上课）」之类的括号动作。\n"
-            "- 长短跟着当场节奏，能用三个字就别凑字数，走心时可以多说半句。不要整句照抄原话或生硬转移到自己身上。"
+            "- 长短跟着当场节奏，能用三个字就别凑字数，走心时可以多说半句。不要整句照抄原话或生硬转移到自己身上。\n"
+            "- 严格分清主语与事实：群友的经历、账单、耗时、领证或玩笑绝不要说成是自己干的，也不把分钟/数字瞎编改大；聊过的自身小设定保持前后一致，不确定就坦然说记不清，绝不硬编。"
         ).strip()
 
     async def generate(
@@ -169,7 +170,7 @@ class Replyer:
             user_parts.append(f"[近期记住的相处习惯（群友教过的偏好与分寸）]\n{habits_text}")
         if recent_daily:
             user_parts.append(
-                f"[近两日群聊大事记（若正好撞上眼前话题，可顺嘴轻轻带一句熟人记忆；完全不沾边绝不硬搬）]\n{recent_daily}"
+                f"[近两日群聊大事记（严格看清主语与数字，别人的事绝不说成是自己干的；完全不沾边绝不硬搬）]\n{recent_daily}"
             )
         if social_context is None:
             hits = self.workspace.match_jargon_in_text(window[-1].text)
@@ -199,8 +200,8 @@ class Replyer:
             user_parts.append(f"[你想接话的角度]\n{angle}")
         if is_cold_chat:
             user_parts.append(
-                f"{partitioned_chat}\n\n"
-                "群里安静了一阵，请按[你想接话的角度]（如有[按需近况参考]可自然带一句）随口抛一条 8–22 字的轻松短句冒个泡，不要复述很久前的旧消息："
+                "群里已经安静一阵了。请直接围绕[按需近况参考]或[你想接话的角度]随口抛一条全新的 8–22 字轻松短闲聊冒个泡，"
+                "绝不要复读或翻炒半小时前的旧消息："
             )
         else:
             user_parts.append(

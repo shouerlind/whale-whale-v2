@@ -313,3 +313,48 @@ def test_sticker_filter_rejects_repo_wallpaper_cat_photo_and_avoids_explanatory_
     )
     assert inc is not None
     assert "[汪汪]" in inc.text and "笑死" in inc.text
+
+
+def test_vision_category_tag_gates_sticker_stealing_and_strips_caption_prefix(tmp_path: Path) -> None:
+    from whale2.tools.vision import parse_vision_summary
+
+    assert parse_vision_summary("[表情包] 小猫瞪眼卖萌，配文「离谱」") == ("表情包", "小猫瞪眼卖萌，配文「离谱」")
+    assert parse_vision_summary("【截图】 游戏服务器维护中双弹窗") == ("截图", "游戏服务器维护中双弹窗")
+    assert parse_vision_summary("无标签旧缓存摘要") == (None, "无标签旧缓存摘要")
+
+    picker = StickerPicker(tmp_path / "STICKERS", cooldown_seconds=0.0, probability=1.0)
+
+    # 1. 视觉模型显式标为 [截图]/[照片]/[插画]/[其他]：即便文案带「滑稽/表情/搞笑」，一律一票否决
+    for idx, tagged in enumerate(
+        (
+            "[截图] 游戏技能面板被绿点恶搞，画面莫名滑稽搞笑",
+            "[截图] 群友连发五条表情回应，搞笑又离谱",
+            "[照片] 台阶上晒太阳的影子被看成穿裙子，搞笑反差",
+            "[插画] 炉石传说炫酷角色皮肤展示，配文帅气",
+            "[其他] 软件报错弹窗提示应用程序已被禁用，崩溃搞笑",
+        ),
+        start=1,
+    ):
+        assert (
+            picker.collect_meme(
+                _png_bytes(240, 240, (10 * idx, 20, 30)),
+                mime="image/png",
+                sha256_hex=f"taggedbad{idx:06d}",
+                summary=tagged,
+            )
+            is None
+        )
+    assert len(picker) == 0
+
+    # 2. 视觉模型显式标为 [表情包]：顺利收录且入库 caption 自动剥离前缀标签
+    saved = picker.collect_meme(
+        _png_bytes(240, 240, (90, 120, 150)),
+        mime="image/png",
+        sha256_hex="taggedgood00001",
+        summary="[表情包] 白发少女啃大馒头配字「哎吖吖～」，卖萌可爱",
+    )
+    assert saved is not None
+    assert len(picker) == 1
+    saved_index = json.loads((tmp_path / "STICKERS" / "index.json").read_text(encoding="utf-8"))
+    assert saved_index[0]["caption"].startswith("白发少女")
+    assert "[表情包]" not in saved_index[0]["caption"]

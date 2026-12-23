@@ -312,3 +312,66 @@ async def test_runtime_graceful_aclose_cancels_tasks_checkpoints_wal_and_release
     assert l0.get_kv(RATE_FUSE_STATE_KEY) is not None
     assert l0.get_kv(DAILY_COUNTERS_KEY) is not None
     l0.close()
+
+
+async def test_delivery_pipeline_retries_transient_not_connected_and_succeeds(tmp_path: Path) -> None:
+    from whale2.brain.agent import AgentTurnResult
+    from whale2.brain.planner import PlanAction, PlanDecision
+    from whale2.runtime.context import GroupContext
+    from whale2.runtime.delivery import DeliveryPipeline
+
+    class _FlakyChannel(_DummyChannel):
+        def __init__(self, fail_times: int, err_msg: str) -> None:
+            super().__init__()
+            self.fail_times = fail_times
+            self.err_msg = err_msg
+            self.attempts = 0
+            self.sent_texts: list[str] = []
+
+        async def send_group_message(self, group_id: str, text: str, reply_to: str | None = None) -> str:
+            self.attempts += 1
+            if self.attempts <= self.fail_times:
+                raise RuntimeError(self.err_msg)
+            self.sent_texts.append(text)
+            return f"msg_{self.attempts}"
+
+    l0 = L0Store(":memory:")
+    try:
+        settings = Settings(
+            _env_file=None,
+            shadow_mode=False,
+            target_group_id="10001",
+            workspace_dir=tmp_path / "ws",
+            shadow_log_path=tmp_path / "shadow.jsonl",
+            vision_enabled=False,
+        )
+        ctx = GroupContext(settings, l0)
+        turn = AgentTurnResult(
+            decision=PlanDecision(action=PlanAction.REPLY, reason="正常接话"),
+            reply="重连完再发一遍",
+            planner_ms=5000,
+            replyer_ms=2000,
+        )
+
+        # 1. LLBot 周期重连导致首次报 retcode=1200: Not connected -> 短暂等待后重试成功且不误标掉线
+        ch_ok = _FlakyChannel(fail_times=1, err_msg="协议端拒绝文字发送(retcode=1200): Not connected")
+        pipe_ok = DeliveryPipeline(ctx, ch_ok, transient_retry_delays=(0.01, 0.01))
+        receipt = await pipe_ok.deliver(turn, trigger_text="测试", is_proactive=True)
+        assert receipt.delivered is True
+        assert ch_ok.attempts == 2
+        assert ch_ok.sent_texts == ["重连完再发一遍"]
+        assert ctx.health.qq_online is True
+
+        # 2. 真正的 Not logged in 不做无意义重试，直接上抛并标记 QQ 离线
+        ch_logout = _FlakyChannel(fail_times=5, err_msg="协议端拒绝文字发送(retcode=1200): Not logged in")
+        pipe_logout = DeliveryPipeline(ctx, ch_logout, transient_retry_delays=(0.01, 0.01))
+        raised = False
+        try:
+            await pipe_logout.deliver(turn, trigger_text="测试", is_proactive=True)
+        except RuntimeError:
+            raised = True
+        assert raised is True
+        assert ch_logout.attempts == 1
+        assert ctx.health.qq_online is False
+    finally:
+        l0.close()

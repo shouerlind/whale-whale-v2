@@ -18,6 +18,12 @@ def _is_qq_offline_error(exc: Exception) -> bool:
     return "not logged in" in low or "retcode=1200" in low
 
 
+def _is_transient_disconnect_error(exc: Exception) -> bool:
+    """LLBot 每 ~20 分钟协议层例行重连约 5–6 秒，期间外发会报 retcode=1200: Not connected。"""
+    low = str(exc).lower()
+    return "retcode=1200" in low and "not connected" in low and "not logged in" not in low
+
+
 @dataclass(frozen=True)
 class DeliveryReceipt:
     """一次群消息外发的结构化回执（供 shadow_log 与 stats 精准统计）。"""
@@ -149,10 +155,12 @@ class DeliveryPipeline:
         channel: ChannelAdapter,
         *,
         sticker_picker: StickerPicker | None = None,
+        transient_retry_delays: tuple[float, ...] = (3.5, 4.5),
     ) -> None:
         self.ctx = ctx
         self.channel = channel
         self.sticker_picker = sticker_picker
+        self.transient_retry_delays = tuple(max(0.0, float(d)) for d in transient_retry_delays)
 
     def _remember_sent(self, msg_id: str | None, text: str, reply_to: str | None) -> None:
         now_ms = int(time.time() * 1000)
@@ -226,15 +234,30 @@ class DeliveryPipeline:
             if not self._can_send():
                 return DeliveryReceipt(idx > 0)
             quote = result.reply_to_msg_id if idx == 0 else None
-            try:
-                msg_id = await self.channel.send_group_message(self.ctx.group_id, seg, reply_to=quote)
-            except Exception as exc:
-                if _is_qq_offline_error(exc):
-                    self.ctx.health.record_qq_online_status(online=False, detail=str(exc))
-                if idx == 0:
-                    raise
-                print(f"[media] 后续分段发送失败: {exc!r}", flush=True)
-                return DeliveryReceipt(True)
+            msg_id: str | None = None
+            attempts = (0.0, *self.transient_retry_delays) if idx == 0 else (0.0,)
+            for retry_idx, wait_sec in enumerate(attempts):
+                if retry_idx > 0:
+                    print(
+                        f"[delivery] 协议端瞬态断连（Not connected），等待 {wait_sec:.1f}s 后重试第 {retry_idx} 次…",
+                        flush=True,
+                    )
+                    await asyncio.sleep(wait_sec)
+                    if not self._can_send():
+                        return DeliveryReceipt(False)
+                try:
+                    msg_id = await self.channel.send_group_message(self.ctx.group_id, seg, reply_to=quote)
+                    break
+                except Exception as exc:
+                    is_last = retry_idx + 1 >= len(attempts)
+                    if idx == 0 and _is_transient_disconnect_error(exc) and not is_last:
+                        continue
+                    if _is_qq_offline_error(exc):
+                        self.ctx.health.record_qq_online_status(online=False, detail=str(exc))
+                    if idx == 0:
+                        raise
+                    print(f"[media] 后续分段发送失败: {exc!r}", flush=True)
+                    return DeliveryReceipt(True)
             if idx == 0:
                 self._count_delivery(is_proactive)
             self._remember_sent(msg_id, seg, quote)
