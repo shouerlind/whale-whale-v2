@@ -1240,6 +1240,9 @@ class LocalWebConsole:
                         if path == "/api/app/restart":
                             self._send_json(HTTPStatus.OK, ctrl.restart_whale())
                             return
+                        if path == "/api/app/reload":
+                            self._send_json(HTTPStatus.OK, ctrl.request_reload_process())
+                            return
                         if path == "/api/app/mode":
                             body = self._read_json_body()
                             if "shadow_mode" not in body:

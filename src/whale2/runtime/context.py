@@ -32,19 +32,22 @@ _FEEDBACK_SIGNAL_RE = re.compile(
     r"日期错|几号了|星期几|周几了|错误记忆|还是那么爱|少说|别老|别总|别每次|"
     r"别学我|学我说话|照抄|复读|答非所问|牛头不对马嘴|串台|听不懂|太长了|太官方|像ai|像人机|"
     r"话(?:太)?密|话(?:太)?多|刷屏了|反驳型|杠精|负优化|禁词|禁用|口癖|又开始|"
+    r"幻觉|真看图了吗|没看图|看没看图|瞎猜|傻了|"
     r"不对|不是这样|不是这个|没这回事|乱说|瞎说|胡说|瞎编|胡编|搞混了|看错了|发错了|回错了|别乱说|别瞎说|别胡说|别编了|说反了)",
     re.IGNORECASE,
 )
 # 2. 鲸鲸刚发言 90 秒内被群友引用回复时的简短纠偏信号（有明确引用指向，防误报）
 _QUOTED_CORRECTION_RE = re.compile(
-    r"(不对|不是这样|不是这个|没这回事|乱说|瞎说|胡说|搞混了|看错了|发错了|回错了|别乱说|说反了|话密|话多|反驳型)"
+    r"(不对|不是这样|不是这个|没这回事|乱说|瞎说|胡说|搞混了|看错了|发错了|回错了|别乱说|说反了|话密|话多|反驳型|幻觉|没看图|真看图了吗)"
 )
 # 3. 鲸鲸刚发言 90 秒内未 @ 时的紧邻纠偏/吐槽强信号（保守白名单，不误伤普通闲聊）
 _FOLLOWUP_CORRECTION_RE = re.compile(
     r"(复读|日期错|几号了|星期几了|周几了|别学我|学我说话|照抄|答非所问|牛头不对马嘴|"
     r"别老|别总|别每次|别说了|不要说了|记错了|说错了|错误记忆|串台了|像人机|人机感|又开始了|"
-    r"话(?:太)?密|话(?:太)?多|反驳型|负优化|禁用表|口癖)"
+    r"话(?:太)?密|话(?:太)?多|反驳型|负优化|禁用表|口癖|幻觉(?:好|太)?严重|没看图|真看图了吗)"
 )
+# 泛指群内多个复读机 bot 的吐槽（非直接找鲸鲸时跳过，防误捕为对鲸鲸的负面反馈）
+_GROUP_BOT_META_NOISE_RE = re.compile(r"(每个都有.*复读|都有复读功能|这\s*bot\s*也太多)", re.IGNORECASE)
 
 # 持久化 KV 键（存储在 L0 SQLite 的 runtime_kv）
 SLEEP_CURSOR_KEY = "last_sleep_ts_ms"
@@ -80,7 +83,7 @@ def is_feedback_signal(
         if replied_to_self and in_window and _QUOTED_CORRECTION_RE.search(body):
             return True
         return False
-    if targeting_other:
+    if targeting_other or _GROUP_BOT_META_NOISE_RE.search(body):
         return False
     return in_window and bool(_FOLLOWUP_CORRECTION_RE.search(body))
 

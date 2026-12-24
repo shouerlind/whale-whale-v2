@@ -966,6 +966,40 @@ def test_sanitize_reply_and_too_chatty_vibe_downgrade() -> None:
     assert is_feedback_signal("话密了哦", addressed_to_self=True) is True
     assert is_feedback_signal("你怎么成反驳型人格了", addressed_to_self=True) is True
     assert is_feedback_signal("这口癖真别说了", addressed_to_self=False, seconds_since_last_self=15.0) is True
+    assert is_feedback_signal("幻觉好严重", addressed_to_self=False, seconds_since_last_self=20.0) is True
+    assert is_feedback_signal("@鲸鲸 你真看图了吗", addressed_to_self=True) is True
+    assert is_feedback_signal("哦鲸鲸傻了，广西哪有暖气", addressed_to_self=True) is True
+    # 泛指群内其他复读机 bot 的吐槽不应误捕为对鲸鲸的负面反馈
+    assert is_feedback_signal("每个都有复读功能", addressed_to_self=False, seconds_since_last_self=10.0) is False
+
+
+async def test_planner_tolerates_vibe_in_action_and_null_prefer_history(tmp_path: Path) -> None:
+    from whale2.brain.conversation import ChatVibe
+
+    ws = MemoryWorkspace(tmp_path)
+    ws.ensure_initialized()
+    msg = ChatMessage("m1", 1000, "u1", "阿哲", "自我认知边界", False)
+
+    # 1. 模型把 vibe 填进 action 且末尾截断 -> 应容错为 REPLY + ABSURD
+    llm1 = FakeLLM(
+        [
+            '{"action":"absurd","reason":"抽象黑话连发","angle":"顺着自我认知边界一本正经接","vibe":"absurd","lookup_query":"","prefer'
+        ]
+    )
+    dec1, _ = await Planner(llm1, ws, model="fast").decide([msg], addressed_to_self=False)
+    assert dec1.action == PlanAction.REPLY
+    assert dec1.vibe == ChatVibe.ABSURD
+
+    # 2. 模型把 prefer_history 写成 null 且末尾截断 -> 应正常解析为 IGNORE 而非报解析失败
+    llm2 = FakeLLM(
+        [
+            '{"action":"ignore","reason":"单人晒图没接话口","angle":"","vibe":"casual","lookup_query":"","prefer_history":null,"look'
+        ]
+    )
+    dec2, _ = await Planner(llm2, ws, model="fast").decide([msg], addressed_to_self=False)
+    assert dec2.action == PlanAction.IGNORE
+    assert dec2.prefer_history is False
+    assert "决策解析失败" not in dec2.reason
 
 
 async def test_sleep_consolidator_filters_self_meta_banter_loop(tmp_path: Path) -> None:

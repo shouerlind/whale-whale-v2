@@ -43,6 +43,26 @@ class PlanDecision(BaseModel):
     def _coerce_vibe(cls, value: object) -> ChatVibe:
         return parse_vibe(value)
 
+    @field_validator("prefer_history", mode="before")
+    @classmethod
+    def _coerce_prefer_history(cls, value: object) -> bool:
+        if value is None or value == "":
+            return False
+        if isinstance(value, str):
+            return value.strip().lower() in {"true", "1", "yes"}
+        return bool(value)
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _coerce_confidence(cls, value: object) -> float:
+        if value is None or value == "":
+            return 0.5
+        try:
+            num = float(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return 0.5
+        return max(0.0, min(1.0, num))
+
 
 PLANNER_SYSTEM_PROMPT = """你是熟人 QQ 小群里的活人群友「鲸鲸」的注意力决策器（Planner）。
 你的工作不是写回复，而是看完最近一波群聊后，判断此刻最像真人熟人群友的下一步动作。
@@ -81,7 +101,7 @@ PLANNER_SYSTEM_PROMPT = """你是熟人 QQ 小群里的活人群友「鲸鲸」�
    - 当群里正在聊一个你有兴趣接话、但不太确定的专有名词、工具名、缩写、群内黑话时，优先选 "lookup" 后台默默查一下（群内旧事/黑话设 prefer_history=true，外部工具/网络梗设 prefer_history=false）。
    - 绝不要为了在群里追问「这是什么呀」「我没听过」而选 "reply"！
 5. **被直接找时干脆回应**：当 `[是否直接找鲸鲸]` 为「是」（有人 `@鲸鲸`、`[回复鲸鲸]` 或叫你名字）时，说明对方就是在跟你说话，**除非需要先 lookup 查词，否则必须直接选 "reply"，绝不要选 "wait" 等别人先答**。
-6. 无论何时，切入点必须紧贴 `[刚才新冒出来的消息]`，严禁硬拐到自己的课表、吃饭或旧琐事上。"""
+6. 无论何时，切入点必须紧贴 `[刚才新冒出来的消息]`，严禁硬拐到自己的课表、吃饭或旧琐事上；也绝不要为了接话而虚构自己用过某付费模型实测、现实父母/家人或未设定过的地域生活细节（如默认有暖气）。"""
 
 
 def split_context_window(
@@ -291,17 +311,23 @@ class Planner:
             ],
             model=self.model,
             temperature=0.2,
-            max_tokens=1024,
+            max_tokens=1536,
             disable_thinking=self.disable_thinking,
             json_mode=True,
         )
 
         try:
             parsed = extract_json_object(resp.content)
-            # 轻容错：极少数情况下模型把 action 误写成 "reply_to_index" 等含 reply 的字符串
+            # 轻容错：偶发模型把 action 误写成含 reply 的字符串，或误把 vibe 枚举值填进 action
             raw_act = str(parsed.get("action") or "").strip().lower()
-            if raw_act not in {"ignore", "wait", "lookup", "reply"} and "reply" in raw_act:
-                parsed["action"] = "reply"
+            _vibe_names = {v.value for v in ChatVibe}
+            if raw_act not in {"ignore", "wait", "lookup", "reply"}:
+                if "reply" in raw_act:
+                    parsed["action"] = "reply"
+                elif raw_act in _vibe_names and (str(parsed.get("angle") or "").strip() or raw_act != "casual"):
+                    parsed["action"] = "reply"
+                    if not str(parsed.get("vibe") or "").strip():
+                        parsed["vibe"] = raw_act
             decision = PlanDecision.model_validate(parsed)
         except Exception:
             snippet = (resp.content or "").replace("\n", " ")[:120]

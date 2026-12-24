@@ -260,12 +260,11 @@ class WhaleRuntime:
             self._pending_addressed = False
             if self.peer_guard.should_yield(addressed_to_self=addressed):
                 return None
+            if window[-1].is_self:
+                return None
             fuse_block = self.rate_fuse.check_reason()
             if fuse_block and not addressed:
                 record_fuse_block(self.ctx, fuse_block, window[-1].rendered)
-                return None
-
-            if window[-1].is_self:
                 return None
             trigger = focus_message(window, addressed)
             try:

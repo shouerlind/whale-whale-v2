@@ -2097,6 +2097,7 @@
                 <section class="pulse-bar" aria-label="大脑健康脉搏">
                   <span class="pulse-label">大脑脉搏</span>
                   <span class="pill bad clickable" id="svcLlbotAlert" style="display:none;" title="点击重新扫码或重启无头 QQ">● QQ 已掉线（点此恢复）</span>
+                  <span class="pill warn clickable" id="codeUpdatedAlert" style="display:none;" title="检测到源码已更新，点击重载桌面进程以加载最新代码">↻ 源码已更新（点此重载）</span>
                   <span class="pill neutral" id="hlLlm">● 模型：-</span>
                   <span class="pill neutral" id="hlSleep">● 睡眠整理：-</span>
                   <span class="pill neutral" id="hlCheckin">● 每日签到：-</span>
@@ -3203,6 +3204,17 @@
       const llOk = llPortOk && !qqOffline;
       const wRun = Boolean(app.whale_running);
       const headlessTag = Boolean(app.llbot_headless_managed || app.llbot_headless_available);
+      const codeNeedsReload = Boolean(app.code_updated && app.process_reload_supported);
+      const codeAlertEl = $("codeUpdatedAlert");
+      if (codeAlertEl) codeAlertEl.style.display = codeNeedsReload ? "inline-flex" : "none";
+      const restartBtnEl = $("heroRestartBtn");
+      if (restartBtnEl) {
+        restartBtnEl.title = codeNeedsReload
+          ? "检测到源码已更新，点击重载桌面进程加载最新代码"
+          : "平滑重启鲸鲸大脑（保持 QQ 在线）";
+        restartBtnEl.style.borderColor = codeNeedsReload ? "var(--warn-fg)" : "";
+        restartBtnEl.style.color = codeNeedsReload ? "var(--warn-fg)" : "";
+      }
       $("refreshShortcutsBtn").style.display = app.standalone ? "none" : "";
       $("saveRestartSettingsBtn").textContent = wRun ? "保存并重启生效" : "保存并启动";
       const directModel = app.services?.magpie?.local === false;
@@ -3469,7 +3481,48 @@
         doAppAction("/api/app/start", { launch_deps: true }, "正在启动鲸鲸…");
       }
     });
-    $("heroRestartBtn").addEventListener("click", () => doAppAction("/api/app/restart", {}, "正在平滑重启鲸鲸…"));
+    async function reloadAppProcessAction() {
+      if (!confirm("检测到源码已更新，立即重载鲸鲸桌面进程以加载最新代码吗？（约 3~6 秒自动重连）")) return;
+      const oldPid = currentAppState && currentAppState.whale_pid;
+      try {
+        await apiJson("/api/app/reload", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+        showToast("正在重载鲸鲸进程，几秒后自动恢复连接…");
+      } catch (err) {
+        showToast("重载触发失败：" + err.message);
+        return;
+      }
+      const deadline = Date.now() + 25000;
+      const poll = async () => {
+        if (Date.now() > deadline) {
+          showToast("新进程仍在启动，请稍候手动刷新页面");
+          return;
+        }
+        try {
+          const res = await fetch("/api/app/state", { cache: "no-store" });
+          if (res.ok) {
+            const st = await res.json();
+            if (!st.code_updated && (!oldPid || st.whale_pid !== oldPid)) {
+              showToast("✅ 鲸鲸已重载完成，最新代码已生效");
+              await loadAll();
+              return;
+            }
+          }
+        } catch (_) {}
+        setTimeout(poll, 1000);
+      };
+      setTimeout(poll, 1800);
+    }
+
+    $("heroRestartBtn").addEventListener("click", () => {
+      if (currentAppState && currentAppState.code_updated && currentAppState.process_reload_supported) {
+        reloadAppProcessAction();
+      } else {
+        doAppAction("/api/app/restart", {}, "正在平滑重启鲸鲸…");
+      }
+    });
+    if ($("codeUpdatedAlert")) {
+      $("codeUpdatedAlert").addEventListener("click", reloadAppProcessAction);
+    }
     $("modeBadge").addEventListener("click", toggleCurrentGroupShadowAction);
     $("muteBadge").addEventListener("click", toggleCurrentGroupMuteAction);
     $("dockLlbotBtn").addEventListener("click", openQqLoginModal);

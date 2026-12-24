@@ -320,3 +320,70 @@ def test_open_desktop_window_focuses_existing_and_debounces(tmp_path: Path, monk
     assert first == "app_window"
     assert second == "debounced"
     assert len(launched) == 1
+
+
+def test_supervisor_detects_code_update_and_reload_endpoint(tmp_path: Path) -> None:
+    import os
+    import threading
+    from whale2.desktop.app import build_relaunch_command_and_env
+
+    src_pkg = tmp_path / "src" / "whale2"
+    src_pkg.mkdir(parents=True)
+    mod_file = src_pkg / "sample.py"
+    mod_file.write_text("x = 1\n", encoding="utf-8")
+
+    ws = MemoryWorkspace(tmp_path / "workspace")
+    ws.ensure_initialized()
+    l0 = L0Store(tmp_path / "v2_l0.db")
+    reloaded = threading.Event()
+    settings = Settings(
+        _env_file=None,
+        llm_base_url="http://127.0.0.1:3425/v1",
+        onebot_ws_url="ws://127.0.0.1:3001",
+        target_group_id="100000001",
+        workspace_dir=ws.root,
+        l0_db_path=tmp_path / "v2_l0.db",
+        shadow_log_path=tmp_path / "shadow.jsonl",
+        snapshots_dir=tmp_path / "snapshots",
+        web_console_enabled=True,
+        web_console_host="127.0.0.1",
+        web_console_port=0,
+    )
+    sup = DesktopSupervisor(
+        tmp_path,
+        settings,
+        probe_fn=lambda _h, _p: True,
+        on_reload_process=reloaded.set,
+        poll_interval_seconds=0.02,
+    )
+    ctx = GroupContext(settings, l0, workspace=ws)
+    console = LocalWebConsole(ctx, service_probe=lambda _h, _p: True, app_controller=sup)
+    assert console.start() is True
+    try:
+        base = console.url
+        code, st1 = _http_json(base + "/api/app/state")
+        assert code == 200
+        assert st1["code_updated"] is False
+        assert st1["process_reload_supported"] is True
+
+        # 模拟磁盘上 .py 文件更新（mtime 推进 10 秒）
+        future_mt = mod_file.stat().st_mtime + 10.0
+        os.utime(mod_file, (future_mt, future_mt))
+        assert sup.has_code_update(force=True) is True
+
+        code, st2 = _http_json(base + "/api/app/state")
+        assert code == 200 and st2["code_updated"] is True
+
+        code, res = _http_json(base + "/api/app/reload", method="POST", body={})
+        assert code == 200 and res["ok"] is True and res["reloading"] is True
+        assert reloaded.wait(timeout=2.0) is True
+    finally:
+        console.stop()
+        l0.close()
+
+    cmd, env = build_relaunch_command_and_env(
+        tmp_path, executable=r"C:\Python312\pythonw.exe", packaged=False, base_env={}
+    )
+    assert cmd == [r"C:\Python312\pythonw.exe", "-m", "whale2.desktop.app", "--no-window"]
+    assert str(tmp_path / "src") in env["PYTHONPATH"]
+    assert str(tmp_path / ".venv" / "Lib" / "site-packages") in env["PYTHONPATH"]

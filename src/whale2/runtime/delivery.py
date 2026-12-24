@@ -19,9 +19,11 @@ def _is_qq_offline_error(exc: Exception) -> bool:
 
 
 def _is_transient_disconnect_error(exc: Exception) -> bool:
-    """LLBot 每 ~20 分钟协议层例行重连约 5–6 秒，期间外发会报 retcode=1200: Not connected。"""
+    """LLBot 每 ~20 分钟协议层例行重连约 5–6 秒，期间外发可能报 Not connected 或 QQ session changed。"""
     low = str(exc).lower()
-    return "retcode=1200" in low and "not connected" in low and "not logged in" not in low
+    if "retcode=1200" not in low or "not logged in" in low:
+        return False
+    return "not connected" in low or "qq session changed" in low
 
 
 @dataclass(frozen=True)
@@ -123,13 +125,15 @@ def record_turn_decision(
                 flush=True,
             )
     elif result.reply and not stale:
+        send_failed = not ctx.settings.shadow_mode and not ctx.muted and not receipt.delivered
+        action_tag = "SEND_FAIL" if send_failed else "REPLY"
         vibe_tag = (
             f"[{result.decision.vibe.value.upper()}]"
             if result.decision.vibe.value != "casual"
             else ""
         )
         print(
-            f"{grp_tag}[{mode_tag}][REPLY]{vibe_tag} ({result.planner_ms + result.replyer_ms}ms) "
+            f"{grp_tag}[{mode_tag}][{action_tag}]{vibe_tag} ({result.planner_ms + result.replyer_ms}ms) "
             f"<- {latest_input}\n         -> {result.reply}",
             flush=True,
         )
@@ -239,7 +243,7 @@ class DeliveryPipeline:
             for retry_idx, wait_sec in enumerate(attempts):
                 if retry_idx > 0:
                     print(
-                        f"[delivery] 协议端瞬态断连（Not connected），等待 {wait_sec:.1f}s 后重试第 {retry_idx} 次…",
+                        f"[delivery] 协议端瞬态断连/重连中，等待 {wait_sec:.1f}s 后重试第 {retry_idx} 次…",
                         flush=True,
                     )
                     await asyncio.sleep(wait_sec)

@@ -83,6 +83,27 @@ def _find_free_loopback_port(preferred: int = 18346) -> int:
     return preferred
 
 
+def _latest_source_mtime(repo_root: Path) -> float:
+    """扫描源码目录下 .py 文件的最新修改时间（打包版返回 0.0）。"""
+    if getattr(sys, "frozen", False):
+        return 0.0
+    src_dir = Path(repo_root) / "src" / "whale2"
+    if not src_dir.is_dir():
+        return 0.0
+    latest = 0.0
+    try:
+        for path in src_dir.rglob("*.py"):
+            try:
+                mt = path.stat().st_mtime
+            except OSError:
+                continue
+            if mt > latest:
+                latest = mt
+    except OSError:
+        return 0.0
+    return latest
+
+
 def _default_launch_magpie(exe_path: Path) -> None:
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
         subprocess, "DETACHED_PROCESS", 0
@@ -122,6 +143,7 @@ class DesktopSupervisor:
         open_url_fn: Callable[[str], None] | None = None,
         open_folder_fn: Callable[[Path], None] | None = None,
         on_shutdown: Callable[[], None] | None = None,
+        on_reload_process: Callable[[], None] | None = None,
         login_bridge_factory: Callable[[str, str], LLBotLoginBridge] | None = None,
         magpie_wait_seconds: float = 15.0,
         llbot_wait_seconds: float = 30.0,
@@ -137,6 +159,10 @@ class DesktopSupervisor:
         self._open_url = open_url_fn or (lambda url: webbrowser.open(url))
         self._open_folder = open_folder_fn or self._default_open_folder
         self._on_shutdown = on_shutdown
+        self._on_reload_process = on_reload_process
+        self._code_loaded_mtime = _latest_source_mtime(self.repo_root)
+        self._code_check_at = 0.0
+        self._code_updated_cached = False
         self._login_bridge_factory = login_bridge_factory or (
             lambda url, exe: LLBotLoginBridge(url, exe)
         )
@@ -318,6 +344,18 @@ class DesktopSupervisor:
     def _llbot_exe(self) -> Path | None:
         return _to_optional_path(self.settings.llbot_exe_path)
 
+    def has_code_update(self, *, force: bool = False) -> bool:
+        """检测磁盘上的 .py 源码是否比当前进程启动时更新（提示需重载进程而非仅重启线程）。"""
+        if self._code_loaded_mtime <= 0.0:
+            return False
+        now = time.monotonic()
+        if not force and (now - self._code_check_at) < 2.0:
+            return self._code_updated_cached
+        latest = _latest_source_mtime(self.repo_root)
+        self._code_updated_cached = latest > (self._code_loaded_mtime + 1e-6)
+        self._code_check_at = now
+        return self._code_updated_cached
+
     def get_state(self) -> dict[str, Any]:
         self._reload_settings_paths()
         magpie_exe = self._magpie_exe()
@@ -408,6 +446,8 @@ class DesktopSupervisor:
             "whale_pid": pid,
             "bootstrapping": bool(self._bootstrap_active),
             "needs_setup": needs_setup,
+            "code_updated": self.has_code_update(),
+            "process_reload_supported": self._on_reload_process is not None,
             "qq_online": qq_online,
             "needs_llbot_login": bool(qq_offline_detected or (not llbot_ok and phase == "waiting_llbot_login")),
             "llbot_webui_url": self.settings.llbot_webui_url,
@@ -933,10 +973,40 @@ class DesktopSupervisor:
         return {"ok": True, "was_running": True}
 
     def restart_whale(self) -> dict[str, Any]:
+        code_updated = self.has_code_update(force=True)
+        if code_updated:
+            self._record_log(
+                "[launcher] 提示：检测到源码已更新，平滑重启大脑不会重载新 Python 代码，请点「重载应用」加载最新代码"
+            )
         stopped = self.stop_whale()
         if not stopped["ok"]:
             return stopped
-        return self.start_bootstrap_async()
+        res = self.start_bootstrap_async()
+        res["code_updated"] = code_updated
+        return res
+
+    def request_reload_process(self, *, delay_seconds: float = 0.15) -> dict[str, Any]:
+        """进程级重载：先返回响应，再有序停机释放端口/锁并拉起全新鲸鲸进程以加载最新代码。"""
+        cb = self._on_reload_process
+        if cb is None:
+            return {
+                "ok": False,
+                "error": "当前模式不支持进程级重载，请彻底退出应用后重新打开",
+            }
+        self._shutdown_event.set()
+        self._record_log("[launcher] 正在重载鲸鲸桌面进程以加载最新代码…")
+
+        def _do_reload() -> None:
+            if delay_seconds > 0:
+                time.sleep(delay_seconds)
+            cb()
+
+        threading.Thread(target=_do_reload, name="whale2-reload-cb", daemon=True).start()
+        return {
+            "ok": True,
+            "reloading": True,
+            "message": "正在重载鲸鲸进程加载最新代码，几秒后自动重连",
+        }
 
     def start_bootstrap_async(self, *, launch_deps: bool = True) -> dict[str, Any]:
         with self._lock:

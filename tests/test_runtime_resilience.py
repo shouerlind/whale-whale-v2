@@ -353,14 +353,18 @@ async def test_delivery_pipeline_retries_transient_not_connected_and_succeeds(tm
             replyer_ms=2000,
         )
 
-        # 1. LLBot 周期重连导致首次报 retcode=1200: Not connected -> 短暂等待后重试成功且不误标掉线
-        ch_ok = _FlakyChannel(fail_times=1, err_msg="协议端拒绝文字发送(retcode=1200): Not connected")
-        pipe_ok = DeliveryPipeline(ctx, ch_ok, transient_retry_delays=(0.01, 0.01))
-        receipt = await pipe_ok.deliver(turn, trigger_text="测试", is_proactive=True)
-        assert receipt.delivered is True
-        assert ch_ok.attempts == 2
-        assert ch_ok.sent_texts == ["重连完再发一遍"]
-        assert ctx.health.qq_online is True
+        # 1. LLBot 周期重连导致首次报 retcode=1200: Not connected / QQ session changed -> 重试成功且不误标掉线
+        for transient_err in (
+            "协议端拒绝文字发送(retcode=1200): Not connected",
+            "协议端拒绝文字发送(retcode=1200): QQ session changed before the command could be sent",
+        ):
+            ch_ok = _FlakyChannel(fail_times=1, err_msg=transient_err)
+            pipe_ok = DeliveryPipeline(ctx, ch_ok, transient_retry_delays=(0.01, 0.01))
+            receipt = await pipe_ok.deliver(turn, trigger_text="测试", is_proactive=True)
+            assert receipt.delivered is True
+            assert ch_ok.attempts == 2
+            assert ch_ok.sent_texts == ["重连完再发一遍"]
+            assert ctx.health.qq_online is True
 
         # 2. 真正的 Not logged in 不做无意义重试，直接上抛并标记 QQ 离线
         ch_logout = _FlakyChannel(fail_times=5, err_msg="协议端拒绝文字发送(retcode=1200): Not logged in")
@@ -373,5 +377,53 @@ async def test_delivery_pipeline_retries_transient_not_connected_and_succeeds(tm
         assert raised is True
         assert ch_logout.attempts == 1
         assert ctx.health.qq_online is False
+    finally:
+        l0.close()
+
+
+async def test_flush_skips_self_tail_before_fuse_block_and_logs_send_fail(tmp_path: Path, capsys) -> None:
+    from whale2.brain.agent import AgentTurnResult
+    from whale2.brain.planner import PlanAction, PlanDecision
+    from whale2.runtime.delivery import DeliveryReceipt, record_turn_decision
+
+    l0 = L0Store(":memory:")
+    try:
+        shadow_path = tmp_path / "shadow.jsonl"
+        settings = Settings(
+            _env_file=None,
+            shadow_mode=False,
+            target_group_id="10001",
+            workspace_dir=tmp_path / "ws",
+            shadow_log_path=shadow_path,
+            min_gap_seconds=60.0,
+            vision_enabled=False,
+        )
+        rt = WhaleRuntime(settings, _DummyChannel(), _FixedBrain(), l0)
+        now_ms = int(time.time() * 1000)
+        # 模拟刚发完言处于 min_gap 冷却且窗口末尾是机器人自己刚发的消息
+        rt.rate_fuse.record_sent(time.time(), is_proactive=True)
+        rt.ctx.recent.append(ChatMessage("s1", now_ms, "bot", "鲸鲸", "刚发的回复", True))
+
+        res = await rt.flush_pending()
+        assert res is None
+        assert not shadow_path.exists()
+
+        # 正式模式外发失败时，控制台应显式标记 [SEND_FAIL] 而非 [REPLY]
+        turn = AgentTurnResult(
+            decision=PlanDecision(action=PlanAction.REPLY, reason="正常接话"),
+            reply="这条没发出去",
+            planner_ms=100,
+            replyer_ms=200,
+        )
+        record_turn_decision(
+            rt.ctx,
+            turn,
+            DeliveryReceipt(False),
+            latest_input="[10:45:23] 群友: 测试",
+            addressed=True,
+        )
+        captured = capsys.readouterr().out
+        assert "[LIVE][SEND_FAIL]" in captured
+        await rt.aclose()
     finally:
         l0.close()

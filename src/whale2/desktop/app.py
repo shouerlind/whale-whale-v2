@@ -188,6 +188,49 @@ def _resolve_repo_path(repo_root: Path, raw: Path) -> Path:
     return raw if raw.is_absolute() else (repo_root / raw)
 
 
+def build_relaunch_command_and_env(
+    repo_root: Path,
+    *,
+    executable: str | None = None,
+    packaged: bool | None = None,
+    base_env: dict[str, str] | None = None,
+) -> tuple[list[str], dict[str, str]]:
+    """构造进程级重载时的子进程命令与环境（确保跨盘 .venv/site-packages 与 src 完整继承）。"""
+    exe = executable or sys.executable
+    is_pkg = PACKAGED if packaged is None else bool(packaged)
+    env = dict(os.environ if base_env is None else base_env)
+    if is_pkg:
+        return [exe, "--no-window"], env
+
+    root = Path(repo_root)
+    extra_paths = [str(root / ".venv" / "Lib" / "site-packages"), str(root / "src")]
+    existing = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
+    merged: list[str] = []
+    for item in (*extra_paths, *existing):
+        if item and item not in merged:
+            merged.append(item)
+    env["PYTHONPATH"] = os.pathsep.join(merged)
+    env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    return [exe, "-m", "whale2.desktop.app", "--no-window"], env
+
+
+def relaunch_desktop_process(repo_root: Path) -> None:
+    """在当前宿主完全释放端口与锁后，无黑框拉起全新桌面进程（不重复弹新窗口）。"""
+    cmd, env = build_relaunch_command_and_env(repo_root)
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
+        subprocess, "DETACHED_PROCESS", 0
+    )
+    subprocess.Popen(
+        cmd,
+        cwd=str(repo_root),
+        env=env,
+        creationflags=creationflags,
+        close_fds=True,
+    )
+
+
 class DesktopAppHost:
     """鲸鲸 2.0 一体化桌面应用宿主：单端口管理台 + 自动联启管家 + 原生托盘 + 独立窗口。"""
 
@@ -197,6 +240,7 @@ class DesktopAppHost:
         self.profile_dir = self.repo_root / "data" / "app_window_profile"
         self.icon_path = Path(__file__).resolve().parents[1] / "web" / "static" / "whale.ico"
         self._stop_event = threading.Event()
+        self._relaunch_on_exit = False
 
         ws_dir = _resolve_repo_path(self.repo_root, self.settings.workspace_dir)
         l0_path = _resolve_repo_path(self.repo_root, self.settings.l0_db_path)
@@ -224,6 +268,7 @@ class DesktopAppHost:
             self.repo_root,
             self.settings,
             on_shutdown=self.stop,
+            on_reload_process=self.request_reload,
         )
         self.console = LocalWebConsole(
             self.ctx,
@@ -261,6 +306,10 @@ class DesktopAppHost:
         self._stop_event.set()
         self.tray.stop()
 
+    def request_reload(self) -> None:
+        self._relaunch_on_exit = True
+        self.stop()
+
     def run_forever(self) -> None:
         self.console.start()
         self.tray.start()
@@ -278,6 +327,11 @@ class DesktopAppHost:
             self.tray.stop()
             self.console.stop()
             self.l0.close()
+            if self._relaunch_on_exit:
+                try:
+                    relaunch_desktop_process(self.repo_root)
+                except Exception:
+                    pass
 
 
 def main() -> None:
